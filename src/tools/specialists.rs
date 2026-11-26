@@ -1494,79 +1494,6 @@ impl DelegateSqliteSpecialist {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{validate_sqlite_findings, SpecialistQueryArgs, SpecialistSqlQueryTool};
-    use rig::tool::Tool;
-    use std::sync::Arc;
-
-    #[tokio::test]
-    async fn delegated_sqlite_query_tool_is_bounded_and_read_only() {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:")
-            .await
-            .expect("open sqlite");
-        sqlx::query("CREATE TABLE messages(body TEXT)")
-            .execute(&pool)
-            .await
-            .expect("create table");
-        sqlx::query("INSERT INTO messages(body) VALUES ('250,000 EGP')")
-            .execute(&pool)
-            .await
-            .expect("insert row");
-
-        let tool = SpecialistSqlQueryTool::new(
-            Arc::new(pool.clone()),
-            "Determine the debt amount".to_string(),
-        );
-        let result = tool
-            .call(SpecialistQueryArgs {
-                sql: "SELECT body FROM messages".to_string(),
-                max_rows: Some(20),
-            })
-            .await
-            .expect("query call");
-        assert_eq!(result.row_count, 1);
-        assert!(result.result.contains("250,000 EGP"));
-        assert!(result.error.is_none());
-        assert!(validate_sqlite_findings(
-            &serde_json::json!({
-                "findings": [{
-                    "finding": "The debt is 250,000 EGP.",
-                    "query_ids": [result.query_id],
-                    "limitations": ""
-                }]
-            }),
-            &tool.records(),
-        )
-        .is_ok());
-        assert!(validate_sqlite_findings(
-            &serde_json::json!({
-                "findings": [{
-                    "finding": "Unsupported finding",
-                    "query_ids": ["made-up-query"],
-                    "limitations": ""
-                }]
-            }),
-            &tool.records(),
-        )
-        .is_err());
-
-        let rejected = tool
-            .call(SpecialistQueryArgs {
-                sql: "DELETE FROM messages".to_string(),
-                max_rows: None,
-            })
-            .await
-            .expect("validation response");
-        assert!(rejected.error.is_some());
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
-            .fetch_one(&pool)
-            .await
-            .expect("count rows");
-        assert_eq!(count, 1);
-    }
-}
-
 impl Tool for DelegateSqliteSpecialist {
     const NAME: &'static str = "delegate_sqlite_specialist";
 
@@ -1822,5 +1749,78 @@ impl DelegateSqliteSpecialist {
             cached: false,
             output,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{validate_sqlite_findings, SpecialistQueryArgs, SpecialistSqlQueryTool};
+    use rig::tool::Tool;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn delegated_sqlite_query_tool_is_bounded_and_read_only() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("open sqlite");
+        sqlx::query("CREATE TABLE messages(body TEXT)")
+            .execute(&pool)
+            .await
+            .expect("create table");
+        sqlx::query("INSERT INTO messages(body) VALUES ('250,000 EGP')")
+            .execute(&pool)
+            .await
+            .expect("insert row");
+
+        let tool = SpecialistSqlQueryTool::new(
+            Arc::new(pool.clone()),
+            "Determine the debt amount".to_string(),
+        );
+        let result = tool
+            .call(SpecialistQueryArgs {
+                sql: "SELECT body FROM messages".to_string(),
+                max_rows: Some(20),
+            })
+            .await
+            .expect("query call");
+        assert_eq!(result.row_count, 1);
+        assert!(result.result.contains("250,000 EGP"));
+        assert!(result.error.is_none());
+        assert!(validate_sqlite_findings(
+            &serde_json::json!({
+                "findings": [{
+                    "finding": "The debt is 250,000 EGP.",
+                    "query_ids": [result.query_id],
+                    "limitations": ""
+                }]
+            }),
+            &tool.records(),
+        )
+        .is_ok());
+        assert!(validate_sqlite_findings(
+            &serde_json::json!({
+                "findings": [{
+                    "finding": "Unsupported finding",
+                    "query_ids": ["made-up-query"],
+                    "limitations": ""
+                }]
+            }),
+            &tool.records(),
+        )
+        .is_err());
+
+        let rejected = tool
+            .call(SpecialistQueryArgs {
+                sql: "DELETE FROM messages".to_string(),
+                max_rows: None,
+            })
+            .await
+            .expect("validation response");
+        assert!(rejected.error.is_some());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+            .fetch_one(&pool)
+            .await
+            .expect("count rows");
+        assert_eq!(count, 1);
     }
 }

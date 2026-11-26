@@ -162,6 +162,10 @@ struct App {
 }
 
 impl App {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Construct the TUI from its independent operation settings and service handles."
+    )]
     fn new(
         session: AgentSession,
         pool: Arc<SqlitePool>,
@@ -1014,7 +1018,7 @@ fn approx_line_count(lines: &[Line<'_>], width: u16) -> u16 {
         .iter()
         .map(|l| {
             let len: usize = l.spans.iter().map(|s| s.content.len()).sum();
-            (len.max(1) + w - 1) / w
+            len.max(1).div_ceil(w)
         })
         .sum::<usize>() as u16
 }

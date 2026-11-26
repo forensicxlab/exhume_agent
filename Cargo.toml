@@ -1,14 +1,15 @@
 [package]
 name = "exhume_agent"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.92"
 description = "Embeddable investigator-led forensic assistant runtime and CLI for the Exhume framework."
 repository = "https://github.com/forensicxlab/exhume_agent"
-documentation = "https://github.com/forensicxlab/exhume_agent"
+documentation = "https://www.forensicxlab.com/docs/exhume_agent/getting-started"
+readme = "README.md"
 authors = ["Thanatology Assistant", "k1nd0ne"]
 license = "GPL-3.0-only"
-include = ["Cargo.toml", "Cargo.lock", "LICENSE", "src/**/*.rs", "src/skills/*.md", "docs/*.md"]
+include = ["Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "src/**/*.rs", "src/skills/*.md", "tests/**/*.rs"]
 
 [lib]
 name = "exhume_agent"
@@ -27,10 +28,11 @@ tui = [
     "dep:crossterm",
     "dep:dotenvy",
     "dep:futures",
-    "dep:indicatif",
     "dep:ratatui",
     "dep:tracing-subscriber",
 ]
+sqlcipher = ["exhume_indexer/sqlcipher"]
+sqlcipher-vendored-openssl = ["sqlcipher", "exhume_indexer/sqlcipher-vendored-openssl"]
 
 [dependencies]
 # Async runtime
@@ -59,11 +61,10 @@ exhume_body = "=0.7.0"
 exhume_partitions = "=0.5.0"
 exhume_filesystem = "=0.7.0"
 exhume_lvm = "=0.3.0"
-exhume_indexer = "=0.4.0"
+exhume_indexer = "=0.6.0"
 
 # Database
 sqlx = { version = "0.8.2", features = ["sqlite", "runtime-tokio"] }
-exhume_artefacts = "=0.5.0"
 hex = "0.4"
 reqwest = { version = "0.13.2", features = ["blocking", "json", "multipart", "form", "stream"] }
 tempfile = "3.26.0"
@@ -71,7 +72,6 @@ base64 = "0.22.1"
 log = "0.4.29"
 sha2 = "0.10"
 tokio-util = "0.7"
-indicatif = { version = "0.17", optional = true }
 ratatui = { version = "0.29", optional = true }
 crossterm = { version = "0.28", features = ["event-stream"], optional = true }
 futures = { version = "0.3", optional = true }

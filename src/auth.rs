@@ -157,11 +157,11 @@ async fn credential_store_task<T: Send + 'static>(
 }
 
 fn vault_lock_sync(dir: &std::path::Path) -> Result<File> {
-    std::fs::create_dir_all(&dir)?;
+    std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     let mut opts = OpenOptions::new();
     opts.create(true).read(true).write(true);
@@ -1155,6 +1155,7 @@ mod tests {
         let open_lock = |path: &std::path::Path| {
             OpenOptions::new()
                 .create(true)
+                .truncate(false)
                 .read(true)
                 .write(true)
                 .open(path)

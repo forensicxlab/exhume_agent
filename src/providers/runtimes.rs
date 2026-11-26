@@ -398,7 +398,7 @@ pub(super) async fn claude(
 ) -> Result<ProviderResponse> {
     verify_local_managed_settings(&config.model).await?;
     bail!(
-        "Claude account inference is unavailable: official runtime controls cannot guarantee that managed startup hooks/plugins are disabled before evidence is received. No native inference process was launched and no case data was sent. Login/status/logout remain available. Select a separately approved Claude API-key connection, or request the effective-policy attestation feature in docs/account-authentication.md. No fallback was attempted."
+        "Claude account inference is unavailable: official runtime controls cannot guarantee that managed startup hooks/plugins are disabled before evidence is received. No native inference process was launched and no case data was sent. Login/status/logout remain available. Select a separately approved Claude API-key connection. No fallback was attempted."
     )
 }
 

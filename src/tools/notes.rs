@@ -89,7 +89,7 @@ impl Tool for SaveInvestigationNoteTool {
         if let Some(ui) = &self.ui {
             ui.log(format!(
                 "Saving investigation note (significance={significance}): {}",
-                &args.note
+                args.note
             ));
         } else {
             tracing::info!(
