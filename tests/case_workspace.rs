@@ -566,6 +566,31 @@ async fn first_native_case_turn(count_signal: bool, repair_strategy: bool) {
         socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
     }
 
+    // Native certificate setup initializes the shared transport lazily. Prepare
+    // it with synthetic loopback traffic before timing the case protocol; the
+    // real turn still has its unchanged deadline and exact provider-call checks.
+    let warmup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let warmup_endpoint = format!("http://{}/v1", warmup_listener.local_addr().unwrap());
+    let warmup_server = tokio::spawn(async move {
+        let (mut socket, _) = warmup_listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        assert_eq!(request["model"], "transport-setup");
+        let body = json!({"model":"transport-setup","choices":[{"finish_reason":"stop","message":{"content":"ready"}}]}).to_string();
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+    });
+    let warmup_config = serde_json::from_value(json!({
+        "provider":"openai", "endpoint":warmup_endpoint, "model":"transport-setup"
+    }))
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        exhume_agent::providers::complete(&warmup_config, &Default::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    warmup_server.await.unwrap();
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
