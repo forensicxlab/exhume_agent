@@ -45,7 +45,7 @@ struct CacheState {
     generation: Option<String>,
     seeded: bool,
     tokens: BTreeMap<String, CachedAccess>,
-    last_failure: Option<(tokio::time::Instant, String)>,
+    last_failures: BTreeMap<String, (tokio::time::Instant, String)>,
 }
 struct TokenCache {
     state: tokio::sync::Mutex<CacheState>,
@@ -82,17 +82,22 @@ impl TokenCache {
             let mut state = self.state.lock().await;
             // A deliberate user retry may follow a failed automatic/approved
             // request immediately; it must not inherit that request's backoff.
+            state
+                .last_failures
+                .retain(|_, (when, _)| when.elapsed() < FAILURE_BACKOFF);
             if explicit {
-                state.last_failure = None;
+                state.last_failures.remove(&id);
             }
             let result = self.access_locked(&mut state, store, &id, refresher).await;
             if let Err(error) = &result {
                 if state
-                    .last_failure
-                    .as_ref()
+                    .last_failures
+                    .get(&id)
                     .is_none_or(|(when, _)| when.elapsed() >= FAILURE_BACKOFF)
                 {
-                    state.last_failure = Some((tokio::time::Instant::now(), error.to_string()));
+                    state
+                        .last_failures
+                        .insert(id.clone(), (tokio::time::Instant::now(), error.to_string()));
                 }
             }
             result
@@ -152,7 +157,7 @@ impl TokenCache {
         state.generation = Some(generation);
         state.seeded = true;
         state.tokens = tokens;
-        state.last_failure = None;
+        state.last_failures.clear();
     }
 
     async fn refresh_metadata(
@@ -218,7 +223,7 @@ impl TokenCache {
         }
         if generation != state.generation {
             state.tokens.clear();
-            state.last_failure = None;
+            state.last_failures.clear();
             state.generation = generation;
         }
         state.tokens.retain(|_, cached| {
@@ -229,7 +234,7 @@ impl TokenCache {
                 return Ok(cached.token.clone());
             }
         }
-        if let Some((when, error)) = &state.last_failure {
+        if let Some((when, error)) = state.last_failures.get(id) {
             if when.elapsed() < FAILURE_BACKOFF {
                 bail!("Recent credential access failed; retry after a short pause: {error}");
             }
@@ -286,7 +291,7 @@ impl TokenCache {
         }
         state.generation = Some(generation);
         state.seeded = true;
-        state.last_failure = None;
+        state.last_failures.remove(id);
         let token = access.token.clone();
         state.tokens.insert(id.into(), access);
         Ok(token)
@@ -471,6 +476,67 @@ mod tests {
             &cache_for_directory(&one.store.directory).unwrap(),
             &cache_for_directory(&two.store.directory).unwrap()
         ));
+    }
+
+    #[tokio::test]
+    async fn one_accounts_failure_does_not_block_an_uncached_account_or_lose_its_own_backoff() {
+        let fixture = Fixture::new();
+        fixture
+            .backend
+            .vault
+            .lock()
+            .unwrap()
+            .accounts
+            .get_mut("one")
+            .unwrap()
+            .credentials = None;
+        // A saved/disconnected registration already has a published metadata index.
+        // Publish it without seeding either account's access-token cache.
+        fixture
+            .store
+            .load_locked()
+            .unwrap()
+            .publish_refreshed_metadata()
+            .unwrap();
+        let prior_reads = fixture.reads();
+        assert!(fixture
+            .token("one")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("disconnected"));
+        assert_eq!(fixture.reads(), prior_reads + 1);
+
+        // Account two has no cached token yet and must open its own registration.
+        assert_eq!(fixture.token("two").await.unwrap(), "SECRET-access-two");
+        assert_eq!(fixture.reads(), prior_reads + 2);
+        assert!(fixture
+            .token("one")
+            .await
+            .unwrap_err()
+            .to_string()
+            .starts_with("Recent credential access failed"));
+        assert_eq!(
+            fixture.reads(),
+            prior_reads + 2,
+            "Same-account backoff must remain active"
+        );
+
+        let explicit = fixture
+            .cache
+            .clone()
+            .access_with_intent(
+                fixture.store.clone(),
+                "one".into(),
+                fixture.refresher.clone(),
+                true,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(explicit, "ChatGPT account is disconnected");
+        assert_eq!(fixture.reads(), prior_reads + 3);
+        assert_eq!(fixture.refresher.calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

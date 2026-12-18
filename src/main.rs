@@ -41,7 +41,7 @@ struct Args {
     #[arg(short, long, conflicts_with = "image")]
     folder: Option<String>,
 
-    /// Model provider (openai, mistral, claude, ollama, or copilot)
+    /// Model provider (openai, mistral, claude, anthropic, or ollama)
     #[arg(short, long, env = "AGENT_PROVIDER")]
     provider: Option<String>,
 
@@ -52,6 +52,14 @@ struct Args {
     /// API base endpoint (mostly for Ollama or OpenAI compatible proxies)
     #[arg(short, long, env = "AGENT_ENDPOINT")]
     endpoint: Option<String>,
+
+    /// Versioned team JSON. Keys are read from AGENT_KEY_<CONNECTION_ID> variables.
+    #[arg(long, env = "AGENT_TEAM_CONFIG")]
+    team_config: Option<std::path::PathBuf>,
+
+    /// Case manifest: case_id, workspace directory and an explicit sources array.
+    #[arg(long, conflicts_with_all=["image","folder","db_path","allow_shell"])]
+    case_manifest: Option<std::path::PathBuf>,
 
     /// Treat the image as a single logical volume (no partition discovery)
     #[arg(short, long)]
@@ -92,6 +100,9 @@ async fn main() -> anyhow::Result<()> {
         return account_action(&args, action).await;
     }
 
+    if args.case_manifest.is_some() {
+        return run_case_manifest(args).await;
+    }
     println!(
         "{}",
         "==============================================="
@@ -161,19 +172,46 @@ async fn main() -> anyhow::Result<()> {
 
     println!("{} {}", "Index Database:".bold(), db_path.display());
 
-    // Attempt building config
-    let mut config = AgentConfig::from_environment_or_args_with_auth(
-        args.provider,
-        args.model,
-        args.endpoint,
-        args.auth_mode.as_deref().map(|mode| {
-            if mode == "subscription" {
-                exhume_agent::auth::AuthMode::Subscription
-            } else {
-                exhume_agent::auth::AuthMode::ApiKey
-            }
-        }),
-    )?;
+    let mut configured_team = if let Some(path) = args.team_config {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(1024 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 1024 * 1024 {
+            anyhow::bail!("Team configuration exceeds 1 MiB");
+        }
+        let team = serde_json::from_slice::<exhume_agent::team::TeamConfig>(&bytes)?.migrate();
+        team.validate()?;
+        let secrets = team
+            .connections
+            .iter()
+            .filter_map(|c| {
+                std::env::var(format!("AGENT_KEY_{}", c.id.to_ascii_uppercase()))
+                    .ok()
+                    .map(|key| (c.id.clone(), key))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        Some((team, secrets))
+    } else {
+        None
+    };
+    let mut config = if let Some((team, secrets)) = &configured_team {
+        team.resolve(&team.lead, secrets)?
+    } else {
+        AgentConfig::from_environment_or_args_with_auth(
+            args.provider,
+            args.model,
+            args.endpoint,
+            args.auth_mode.as_deref().map(|mode| {
+                if mode == "subscription" {
+                    exhume_agent::auth::AuthMode::Subscription
+                } else {
+                    exhume_agent::auth::AuthMode::ApiKey
+                }
+            }),
+        )?
+    };
     if args.account_id.is_some() {
         config.account_id = args.account_id;
     }
@@ -181,6 +219,12 @@ async fn main() -> anyhow::Result<()> {
         config.runtime_path = args.runtime_path;
     }
 
+    if configured_team.is_none() {
+        configured_team = Some((
+            exhume_agent::team::TeamConfig::from_legacy(&config),
+            std::collections::BTreeMap::from([("legacy".into(), config.api_key.clone())]),
+        ));
+    }
     println!("{} {}", "LLM Provider:".bold(), config.provider);
     println!("{} {}", "LLM Model:".bold(), config.model);
 
@@ -223,7 +267,7 @@ async fn main() -> anyhow::Result<()> {
         policy: policy.clone(),
     };
 
-    let agent_probe = ExhumeAgent::new_with_options(
+    let mut agent_probe = ExhumeAgent::new_with_options(
         config.clone(),
         target_path.clone(),
         db_path.clone(),
@@ -234,6 +278,9 @@ async fn main() -> anyhow::Result<()> {
         options.clone(),
     )
     .with_body_open_options(body_open_options.clone());
+    if let Some((team, secrets)) = &configured_team {
+        agent_probe = agent_probe.with_team(team.clone(), secrets.clone())?;
+    }
     let mut existing_messages = agent_probe.load_history().await.unwrap_or_default();
 
     if args.new_session && !existing_messages.is_empty() {
@@ -253,7 +300,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let (ui, ui_rx) = UiHandle::channel_with_context("default", evidence_id, 512);
-    let agent = ExhumeAgent::new_with_options(
+    let mut agent = ExhumeAgent::new_with_options(
         config,
         target_path.clone(),
         db_path,
@@ -264,6 +311,9 @@ async fn main() -> anyhow::Result<()> {
         options,
     )
     .with_body_open_options(body_open_options);
+    if let Some((team, secrets)) = configured_team {
+        agent = agent.with_team(team, secrets)?;
+    }
     let session = AgentSession::open(agent).await?;
     let report_mode = ReportMode {
         enabled: true,
@@ -443,4 +493,118 @@ fn password_args(command: clap::Command) -> clap::Command {
                 .action(clap::ArgAction::SetTrue)
                 .help("Read the image container password from stdin; remove one trailing line ending."),
         )
+}
+
+async fn run_case_manifest(args: Args) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::{collections::BTreeMap, io::Read};
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Manifest {
+        case_id: String,
+        workspace: std::path::PathBuf,
+        sources: Vec<exhume_agent::case::CaseSourceInput>,
+    }
+    let path = args.case_manifest.context("Missing manifest")?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)?
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 1024 * 1024 {
+        anyhow::bail!("Case manifest exceeds 1 MiB");
+    }
+    let mut manifest: Manifest = serde_json::from_slice(&bytes)?;
+    let base = path
+        .canonicalize()?
+        .parent()
+        .context("No manifest directory")?
+        .to_path_buf();
+    if manifest.workspace.is_relative() {
+        manifest.workspace = base.join(manifest.workspace);
+    }
+    for source in &mut manifest.sources {
+        if source.source_path.is_relative() {
+            source.source_path = base.join(&source.source_path);
+        }
+        if source.index_path.is_relative() {
+            source.index_path = base.join(&source.index_path);
+        }
+    }
+    let (team, secrets) = if let Some(path) = args.team_config {
+        let mut data = Vec::new();
+        std::fs::File::open(path)?
+            .take(1024 * 1024 + 1)
+            .read_to_end(&mut data)?;
+        if data.len() > 1024 * 1024 {
+            anyhow::bail!("Team file exceeds 1 MiB");
+        }
+        let team = serde_json::from_slice::<exhume_agent::team::TeamConfig>(&data)?.migrate();
+        team.validate()?;
+        let secrets = team
+            .connections
+            .iter()
+            .filter_map(|c| {
+                std::env::var(format!("AGENT_KEY_{}", c.id.to_ascii_uppercase()))
+                    .ok()
+                    .map(|key| (c.id.clone(), key))
+            })
+            .collect::<BTreeMap<_, _>>();
+        (team, secrets)
+    } else {
+        let config = AgentConfig::from_environment_or_args_with_auth(
+            args.provider,
+            args.model,
+            args.endpoint,
+            None,
+        )?;
+        let secrets = BTreeMap::from([("legacy".into(), config.api_key.clone())]);
+        (
+            exhume_agent::team::TeamConfig::from_legacy(&config),
+            secrets,
+        )
+    };
+    let config = team.resolve(&team.lead, &secrets)?;
+    let case = exhume_agent::case::CaseWorkspace::open(
+        manifest.case_id,
+        manifest.workspace,
+        manifest.sources,
+        BTreeMap::new(),
+    )
+    .await?;
+    let session_id = format!(
+        "case-{}",
+        &exhume_indexer::correlation::digest(serde_json::to_vec(
+            &serde_json::json!({"workspace":case.id,"sources":case.source_inputs()})
+        )?)[..16]
+    );
+    let (ui, receiver) =
+        UiHandle::channel_with_context(&session_id, case.primary_evidence_id(), 512);
+    let agent = case
+        .agent(
+            config.clone(),
+            AgentOptions {
+                session_id,
+                evidence_id: case.primary_evidence_id(),
+                ..Default::default()
+            },
+            Some(ui),
+        )
+        .await?
+        .with_team(team, secrets)?;
+    let pool = agent.state_pool().clone();
+    let session = AgentSession::open(agent).await?;
+    let report = ReportMode {
+        enabled: true,
+        export_path: session.investigation_snapshot().await?.report_path,
+    };
+    tui::run(
+        session,
+        pool,
+        report,
+        receiver,
+        format!("Case {}", case.case_id),
+        config.provider,
+        config.model,
+    )
+    .await
 }

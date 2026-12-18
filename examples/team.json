@@ -1,0 +1,58 @@
+{
+  "schema_version": 2,
+  "connections": [
+    {
+      "id": "local",
+      "name": "Local Ollama",
+      "provider": "ollama",
+      "endpoint": "http://localhost:11434",
+      "auth_mode": "api_key",
+      "account_id": null,
+      "runtime_path": null
+    }
+  ],
+  "lead": {
+    "connection_id": "local",
+    "model": "select-your-tool-capable-model"
+  },
+  "specialists": [
+    {
+      "id": "index_sqlite",
+      "name": "SQLite index specialist",
+      "category": "index_sqlite",
+      "description": "Retrieve cited Exhume index records and resolve candidate file identities for the lead.",
+      "model": {
+        "connection_id": "local",
+        "model": "select-your-tool-capable-sql-model"
+      },
+      "preprocessing_model": null,
+      "enabled": true,
+      "default_for_category": true,
+      "max_duration_secs": 120,
+      "max_follow_ups": 3,
+      "max_output_bytes": 65536
+    },
+    {
+      "id": "documents",
+      "name": "Local document specialist",
+      "category": "document",
+      "description": "Interpret extracted document passages and cite page, paragraph or line locations.",
+      "model": {
+        "connection_id": "local",
+        "model": "select-your-document-reasoning-model"
+      },
+      "preprocessing_model": null,
+      "enabled": true,
+      "default_for_category": true,
+      "max_duration_secs": 120,
+      "max_follow_ups": 3,
+      "max_output_bytes": 65536
+    }
+  ],
+  "document_tools": {
+    "pdfinfo": "pdfinfo",
+    "pdftotext": "pdftotext",
+    "pdftoppm": "pdftoppm",
+    "tesseract": "tesseract"
+  }
+}

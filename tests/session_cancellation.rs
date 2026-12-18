@@ -190,10 +190,9 @@ async fn close_cancels_inflight_tool_and_remains_closed_after_turn_cleanup() {
         started: started.clone(),
     }));
     let session = AgentSession::open(agent).await.unwrap();
-    session
-        .submit("Review synthetic coverage", None)
-        .await
-        .unwrap();
+    let mut brief = session.snapshot().await.unwrap().case_template.unwrap();
+    brief.objective = "Review synthetic coverage".into();
+    session.prepare_case(brief).await.unwrap();
     session
         .propose_steps(vec![StepProposal {
             id: "cancelled-step".into(),
@@ -221,14 +220,21 @@ async fn close_cancels_inflight_tool_and_remains_closed_after_turn_cleanup() {
         .await
         .unwrap();
     let running = session.clone();
-    let turn = tokio::spawn(async move {
+    let mut turn = tokio::spawn(async move {
         running
             .submit("Run approved step", Some("cancelled-turn".into()))
             .await
     });
-    tokio::time::timeout(Duration::from_secs(5), started.notified())
-        .await
-        .unwrap();
+    // Startup includes provider transport initialization and source validation.
+    // Keep this separate from the five-second cancellation deadline below.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            _ = started.notified() => (),
+            result = &mut turn => panic!("Turn ended before the fixture tool started: {result:?}"),
+        }
+    })
+    .await
+    .unwrap();
     tokio::time::timeout(Duration::from_secs(5), session.close())
         .await
         .unwrap()
@@ -327,10 +333,9 @@ async fn source_rebinding_during_tool_preserves_raw_output_as_unknown() {
         replacement: replacement.display().to_string(),
     }));
     let session = AgentSession::open(agent).await.unwrap();
-    session
-        .submit("Review synthetic coverage", None)
-        .await
-        .unwrap();
+    let mut brief = session.snapshot().await.unwrap().case_template.unwrap();
+    brief.objective = "Review synthetic coverage".into();
+    session.prepare_case(brief).await.unwrap();
     session
         .propose_steps(vec![StepProposal {
             id: "rebound-step".into(),
@@ -359,7 +364,7 @@ async fn source_rebinding_during_tool_preserves_raw_output_as_unknown() {
         .await
         .unwrap();
     let error = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         session.submit("Run approved step", None),
     )
     .await

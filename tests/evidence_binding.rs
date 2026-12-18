@@ -203,10 +203,9 @@ async fn changed_index_binding_interrupts_approval_before_provider_request() {
     let session = AgentSession::open(agent(&image, &db, &pool, 1))
         .await
         .unwrap();
-    session
-        .submit("Describe available coverage", None)
-        .await
-        .unwrap();
+    let mut brief = session.snapshot().await.unwrap().case_template.unwrap();
+    brief.objective = "Describe available coverage".into();
+    session.prepare_case(brief).await.unwrap();
     let step = session.investigation_snapshot().await.unwrap().steps[0]
         .proposal
         .id

@@ -5,7 +5,6 @@ use crate::tools::query_index::validate_read_query;
 use crate::ui::{SpecialistKind, SpecialistUpdate, UiHandle};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use futures_util::TryStreamExt;
-use log::debug;
 use rig::client::CompletionClient;
 use rig::completion::{Prompt, ToolDefinition};
 use rig::providers::{ollama, openai};
@@ -572,32 +571,6 @@ async fn specialist_prompt(
                     message: format!("Specialist LLM call failed: {}", e),
                 })
         }
-        "copilot" => {
-            // forensic-llm is an OpenAI-compatible vLLM server (Chat Completions) on port 8000
-            let llm_url = config
-                .copilot_llm_endpoint()
-                .map_err(|error| SpecialistError {
-                    message: error.to_string(),
-                })?;
-            debug!(
-                "[copilot] specialist LLM → {} (model: {})",
-                llm_url, config.model
-            );
-            let client: openai::CompletionsClient = openai::CompletionsClient::builder()
-                .api_key("no-key")
-                .base_url(&llm_url)
-                .build()
-                .map_err(|e| SpecialistError {
-                    message: format!("Failed to initialize copilot client: {}", e),
-                })?;
-            let agent = client.agent(&config.model).preamble(preamble).build();
-            agent
-                .prompt(prompt_text)
-                .await
-                .map_err(|e| SpecialistError {
-                    message: format!("Specialist LLM call failed: {}", e),
-                })
-        }
         other => Err(SpecialistError {
             message: format!("Unsupported specialist provider: {}", other),
         }),
@@ -681,144 +654,10 @@ async fn sqlite_specialist_prompt(
                     })?;
             run_with_client!(client)
         }
-        "copilot" => {
-            let llm_url = config
-                .copilot_llm_endpoint()
-                .map_err(|error| SpecialistError {
-                    message: error.to_string(),
-                })?;
-            let client: openai::CompletionsClient = openai::CompletionsClient::builder()
-                .api_key("no-key")
-                .base_url(&llm_url)
-                .build()
-                .map_err(|e| SpecialistError {
-                    message: format!("Failed to initialize copilot client: {e}"),
-                })?;
-            run_with_client!(client)
-        }
         other => Err(SpecialistError {
             message: format!("Unsupported SQLite specialist provider: {other}"),
         }),
     }
-}
-
-/// Send a base64-encoded image to the dfi-copilot image2text service and return the description.
-async fn copilot_image_describe(
-    url: &str,
-    image_base64: &str,
-    file_name: &str,
-) -> Result<String, SpecialistError> {
-    debug!("[copilot] image2text POST {} (file: '{}')", url, file_name);
-    let body = serde_json::json!({
-        "image_base64": image_base64,
-        "prompt": "You are a forensic image analyst. Describe this image in forensic detail. \
-                   Identify all visible people, objects, text, locations, timestamps, and activities. \
-                   Note anything that may be relevant to a criminal or civil investigation."
-    });
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|error| SpecialistError {
-            message: format!("Failed to build image2text client: {error}"),
-        })?;
-    let resp = client
-        .post(url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| SpecialistError {
-            message: format!("image2text: connection to {} failed: {}", url, e),
-        })?;
-
-    let status = resp.status();
-    debug!("[copilot] image2text response status: {}", status);
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(SpecialistError {
-            message: format!(
-                "image2text returned HTTP {} for '{}': {}",
-                status, file_name, body
-            ),
-        });
-    }
-
-    let json: serde_json::Value = resp.json().await.map_err(|e| SpecialistError {
-        message: format!("image2text response parse failed ({}): {}", url, e),
-    })?;
-    debug!("[copilot] image2text raw response: {}", json);
-    json.get("text")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| SpecialistError {
-            message: format!(
-                "image2text returned no 'text' field for '{}'. Full response: {}",
-                file_name, json
-            ),
-        })
-}
-
-/// Send an audio file to the dfi-copilot audio2text service and return the transcription text.
-async fn copilot_audio_transcribe(
-    url: &str,
-    audio_bytes: Vec<u8>,
-    ext: &str,
-    file_name: &str,
-) -> Result<String, SpecialistError> {
-    debug!(
-        "[copilot] audio2text POST {} (file: '{}', {} bytes, ext: {})",
-        url,
-        file_name,
-        audio_bytes.len(),
-        ext
-    );
-    let mime = format!("audio/{}", ext);
-    let part = reqwest::multipart::Part::bytes(audio_bytes)
-        .file_name(format!("audio.{}", ext))
-        .mime_str(&mime)
-        .map_err(|e| SpecialistError {
-            message: format!("Failed to build multipart for '{}': {}", file_name, e),
-        })?;
-    let form = reqwest::multipart::Form::new().part("file", part);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(|error| SpecialistError {
-            message: format!("Failed to build audio2text client: {error}"),
-        })?;
-    let resp = client
-        .post(url)
-        .multipart(form)
-        .send()
-        .await
-        .map_err(|e| SpecialistError {
-            message: format!("audio2text: connection to {} failed: {}", url, e),
-        })?;
-
-    let status = resp.status();
-    debug!("[copilot] audio2text response status: {}", status);
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(SpecialistError {
-            message: format!(
-                "audio2text returned HTTP {} for '{}': {}",
-                status, file_name, body
-            ),
-        });
-    }
-
-    let json: serde_json::Value = resp.json().await.map_err(|e| SpecialistError {
-        message: format!("audio2text response parse failed ({}): {}", url, e),
-    })?;
-    debug!("[copilot] audio2text raw response: {}", json);
-    json.get("text")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| SpecialistError {
-            message: format!(
-                "audio2text returned no 'text' field for '{}'. Full response: {}",
-                file_name, json
-            ),
-        })
 }
 
 /// Helper to build a specialist vision prompt using OpenAI (vision requires OpenAI).
@@ -950,6 +789,11 @@ impl DelegateImageSpecialist {
         args: &DelegateArgs,
         progress: &SpecialistProgress,
     ) -> Result<SpecialistOutcome, SpecialistError> {
+        self.config
+            .processing_destination()
+            .map_err(|error| SpecialistError {
+                message: error.to_string(),
+            })?;
         // Return cached result if this file was already analyzed in a prior session
         if let Ok(Some(cached)) = sqlx::query(
             r#"SELECT sf.name, ao.text, ao.json
@@ -1022,27 +866,7 @@ impl DelegateImageSpecialist {
             - `summary`: A concise 1-2 sentence description explaining the forensic significance.\
             Do not include any markdown format tags like ```json.";
 
-        let response = if self.config.provider == "copilot" {
-            // Two-step pipeline: Qwen-VL describes the image, forensic-llm scores it
-            progress.stage("Vision model describing image...");
-            let endpoint =
-                self.config
-                    .copilot_image_endpoint()
-                    .map_err(|error| SpecialistError {
-                        message: error.to_string(),
-                    })?;
-            let description = copilot_image_describe(&endpoint, &base64_data, file_name).await?;
-            progress.stage("Scoring description with forensic LLM...");
-            specialist_prompt(
-                &self.config,
-                preamble,
-                &format!(
-                        "Investigation objective: {}\nFile: {}\nVisual description produced by a vision model:\n{}",
-                    args.objective, file_name, description
-                ),
-            )
-            .await?
-        } else {
+        let response = {
             let data_uri = format!("data:{};base64,{}", mime_type, base64_data);
             let image_message = rig::completion::Message::User {
                 content: rig::one_or_many::OneOrMany::many(vec![
@@ -1219,6 +1043,11 @@ impl DelegateAudioSpecialist {
         args: &DelegateArgs,
         progress: &SpecialistProgress,
     ) -> Result<SpecialistOutcome, SpecialistError> {
+        self.config
+            .processing_destination()
+            .map_err(|error| SpecialistError {
+                message: error.to_string(),
+            })?;
         // Return cached result if this file was already analyzed in a prior session
         if let Ok(Some(cached)) = sqlx::query(
             r#"SELECT sf.name, ao.text, ao.json
@@ -1275,16 +1104,7 @@ impl DelegateAudioSpecialist {
             .unwrap_or("wav")
             .to_lowercase();
 
-        let transcription = if self.config.provider == "copilot" {
-            progress.stage("Transcribing audio via audio2text service...");
-            let endpoint =
-                self.config
-                    .copilot_audio_endpoint()
-                    .map_err(|error| SpecialistError {
-                        message: error.to_string(),
-                    })?;
-            copilot_audio_transcribe(&endpoint, content.clone(), &ext, file_name).await?
-        } else {
+        let transcription = {
             if self.config.api_key.is_empty() {
                 return Err(SpecialistError {
                     message: "OpenAI API Key is missing. Whisper transcription requires a valid OpenAI Key."
@@ -1556,6 +1376,11 @@ impl DelegateSqliteSpecialist {
         args: &DelegateArgs,
         progress: &SpecialistProgress,
     ) -> Result<SpecialistOutcome, SpecialistError> {
+        self.config
+            .processing_destination()
+            .map_err(|error| SpecialistError {
+                message: error.to_string(),
+            })?;
         // Return cached result if this file was already analyzed in a prior session
         if let Ok(Some(cached)) = sqlx::query(
             r#"SELECT sf.name, ao.text, ao.json

@@ -88,7 +88,7 @@ impl Tool for ListPartitionsTool {
         let sector_size = body.get_sector_size();
         let mut results = Vec::new();
 
-        let parts = Partitions::new(&mut body).map_err(|e| PartitionError(e.to_string()))?;
+        let parts = Partitions::inspect(&mut body).map_err(|e| PartitionError(e.to_string()))?;
 
         if let Some(gpt) = parts.gpt {
             for (i, entry) in gpt.partition_entries.iter().enumerate() {

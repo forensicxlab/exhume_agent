@@ -64,7 +64,7 @@ pub fn classify(tool: &str, raw: Result<String, String>) -> ToolOutcome {
                 && value.get("dump_path").and_then(Value::as_str).is_some()
                 && value.get("error") == Some(&Value::Null)
         }
-        "query_index" | "query_sqlite_file" => {
+        "query_index" | "query_sqlite_file" | "index_query" => {
             value.get("row_count").is_some() && value.get("error") == Some(&Value::Null)
         }
         "shell" => exit == Some(0),
@@ -80,16 +80,25 @@ pub fn classify(tool: &str, raw: Result<String, String>) -> ToolOutcome {
         outcome.coverage.limitations.push("The tool's success contract is not recognized. This result cannot support an observation.".into());
         return outcome;
     }
-    let partial = ["truncated", "is_truncated", "cells_truncated"]
+    let omitted = ["truncated", "is_truncated", "cells_truncated"]
         .iter()
-        .any(|key| value.get(*key) == Some(&Value::Bool(true)))
-        || value.get("status").and_then(Value::as_str) == Some("partial");
+        .any(|key| value.get(*key) == Some(&Value::Bool(true)));
+    let declared_partial = explicit_status == Some("partial");
+    // Partial source coverage is distinct from shortened output. Older native
+    // contracts used only status=partial, so retain their conservative fallback.
+    // Explicit omission flags always win over an explicit truncated=false.
+    let truncated = omitted
+        || value
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(declared_partial);
+    let partial = declared_partial || truncated;
     outcome.status = if partial {
         ToolStatus::Partial
     } else {
         ToolStatus::Success
     };
-    outcome.coverage.truncated = partial;
+    outcome.coverage.truncated = truncated;
     // Completion of one operation never implies complete coverage of the evidence source.
     outcome.coverage.complete = false;
     if let Some(limitations) = value.get("limitations").and_then(Value::as_array) {
@@ -101,7 +110,7 @@ pub fn classify(tool: &str, raw: Result<String, String>) -> ToolOutcome {
         );
     }
     outcome.coverage.limitations.push("Coverage is limited to the exact parameters and returned records; absence elsewhere has not been established.".into());
-    if partial {
+    if truncated {
         outcome.coverage.limitations.push(
             "The result contains a bounded sample, omitted metadata, or shortened content.".into(),
         );
@@ -179,5 +188,39 @@ mod tests {
     #[test]
     fn unicode_display_boundaries_are_safe() {
         assert!(display_excerpt("évidence", 1).starts_with('\n'));
+    }
+    #[test]
+    fn partial_source_coverage_does_not_invent_output_truncation() {
+        let result=classify("delegate_index_task",Ok(serde_json::json!({"status":"partial","truncated":false,"limitations":["The source was indexed with issues."],"count":"5"}).to_string()));
+        assert_eq!(result.status, ToolStatus::Partial);
+        assert!(!result.coverage.truncated);
+        assert!(!result.coverage.complete);
+        assert!(result
+            .coverage
+            .limitations
+            .iter()
+            .any(|text| text.contains("indexed with issues")));
+        assert!(!result
+            .coverage
+            .limitations
+            .iter()
+            .any(|text| text.contains("bounded sample")));
+    }
+    #[test]
+    fn legacy_partial_and_explicit_omission_remain_conservative() {
+        for value in [
+            serde_json::json!({"status":"partial"}),
+            serde_json::json!({"status":"partial","truncated":false,"cells_truncated":true}),
+            serde_json::json!({"status":"success","truncated":false,"is_truncated":true}),
+        ] {
+            let result = classify("delegate_index_task", Ok(value.to_string()));
+            assert_eq!(result.status, ToolStatus::Partial);
+            assert!(result.coverage.truncated);
+            assert!(result
+                .coverage
+                .limitations
+                .iter()
+                .any(|text| text.contains("bounded sample")));
+        }
     }
 }

@@ -1,16 +1,22 @@
 pub mod agent;
 pub mod auth;
+pub mod case;
 pub mod config;
 pub mod db_helpers;
 pub mod evidence_io;
 pub mod execution;
+pub mod index_specialist;
 pub mod investigation;
 pub mod paths;
 pub mod policy;
 pub mod providers;
 pub mod report;
+pub mod retrieval;
+pub mod retrieval_embeddings;
 pub mod runtime;
 pub mod session;
+pub mod tasks;
+pub mod team;
 pub mod tools;
 #[cfg(feature = "tui")]
 pub mod tui;
@@ -79,5 +85,6 @@ pub async fn ensure_agent_tables(pool: &SqlitePool) -> Result<()> {
     .await?;
 
     report::ensure_tables(pool).await?;
+    tasks::ensure_tables(pool).await?;
     Ok(())
 }

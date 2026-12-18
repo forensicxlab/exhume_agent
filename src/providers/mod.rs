@@ -69,9 +69,7 @@ pub async fn complete(config: &AgentConfig, request: &ProviderRequest) -> Result
         ("claude" | "anthropic", AuthMode::Subscription) => runtimes::claude(config, request).await,
         ("mistral", AuthMode::Subscription) => http::mistral_account(config, request).await,
         ("ollama", AuthMode::ApiKey) => http::chat(config, request, true).await,
-        ("openai" | "mistral" | "copilot", AuthMode::ApiKey) => {
-            http::chat(config, request, false).await
-        }
+        ("openai" | "mistral", AuthMode::ApiKey) => http::chat(config, request, false).await,
         ("claude" | "anthropic", AuthMode::ApiKey) => http::anthropic(config, request).await,
         _ => bail!("Unsupported provider/authentication combination; no fallback was attempted"),
     }?;
@@ -99,7 +97,7 @@ fn provenance(config: &AgentConfig, actual_model: &str) -> Result<ProviderProven
             ("openai", AuthMode::Subscription) => "chatgpt_plan",
             ("mistral", AuthMode::Subscription) => "mistral_account_api_allowance_or_payg",
             ("claude" | "anthropic", AuthMode::Subscription) => "claude_native_account",
-            ("ollama" | "copilot", _) => "local_or_configured_service",
+            ("ollama", _) => "local_or_configured_service",
             _ => "api_key",
         }
         .into(),

@@ -97,7 +97,7 @@ async fn chat_with_key(
     if !request.tools.is_empty() {
         payload["tools"] = json!(tool_functions(request));
     }
-    let mut call = auth::http_client()?.post(&url).json(&payload);
+    let mut call = auth::http_client().await?.post(&url).json(&payload);
     if !key.is_empty() {
         call = call.bearer_auth(key);
     }
@@ -211,7 +211,8 @@ pub(super) async fn chatgpt(
     request: &ProviderRequest,
 ) -> Result<ProviderResponse> {
     let token = auth::access_token(config.account_id.as_deref()).await?;
-    let response = auth::http_client()?
+    let response = auth::http_client()
+        .await?
         .post("https://api.openai.com/v1/responses")
         .bearer_auth(token)
         .json(&responses_payload(config, request))
@@ -574,7 +575,8 @@ pub(super) async fn anthropic(
     }
     let payload = json!({"model":config.model,"system":request.instructions,"messages":messages,"max_tokens":8192,"tools":request.tools.iter().map(|t|json!({"name":t.name,"description":t.description,"input_schema":t.parameters})).collect::<Vec<_>>()});
     let response = json_body(
-        auth::http_client()?
+        auth::http_client()
+            .await?
             .post(format!(
                 "{}/messages",
                 config.processing_destination()?.trim_end_matches('/')

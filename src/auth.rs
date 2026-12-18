@@ -18,6 +18,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    sync::OnceCell,
 };
 
 mod cache;
@@ -137,13 +138,27 @@ fn now() -> u64 {
         .as_secs()
 }
 
-pub(crate) fn http_client() -> Result<reqwest::Client> {
-    // Never forward authorization to a redirect destination. No hidden request retries.
-    Ok(reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(180))
-        .build()?)
+pub(crate) async fn http_client() -> Result<reqwest::Client> {
+    static CLIENT: OnceCell<reqwest::Client> = OnceCell::const_new();
+    let client = CLIENT
+        .get_or_try_init(|| async {
+            // Native certificate setup can block. Share the successful transport,
+            // while letting callers cancel initialization and retry after errors.
+            tokio::task::spawn_blocking(|| {
+                // Credentials belong on each request, never on this shared client.
+                // Never forward authorization to a redirect destination.
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(Duration::from_secs(15))
+                    .timeout(Duration::from_secs(180))
+                    .build()
+                    .context("Cannot initialize the provider HTTP transport")
+            })
+            .await
+            .context("The HTTP transport initialization worker could not complete")?
+        })
+        .await?;
+    Ok(client.clone())
 }
 
 /// OS credential APIs may wait for a user prompt or an unavailable system service.
@@ -718,7 +733,8 @@ struct TokenResponse {
     scope: Option<String>,
 }
 async fn token_request(form: &[(&str, &str)]) -> Result<TokenResponse> {
-    let response = http_client()?
+    let response = http_client()
+        .await?
         .post(TOKEN_URL)
         .timeout(Duration::from_secs(30))
         .form(form)
@@ -789,7 +805,8 @@ fn validate_claims(claims: &IdClaims, client_id: &str, nonce: Option<&str>) -> R
     Ok(())
 }
 async fn discovery() -> Result<Value> {
-    let response = http_client()?
+    let response = http_client()
+        .await?
         .get(format!("{ISSUER}/.well-known/openid-configuration"))
         .timeout(Duration::from_secs(30))
         .send()
@@ -832,7 +849,8 @@ async fn validate_id_token(token: &str, client_id: &str, nonce: Option<&str>) ->
         .as_str()
         .ok_or_else(|| anyhow!("Identity token has no signing key"))?;
     let metadata = discovery().await?;
-    let response = http_client()?
+    let response = http_client()
+        .await?
         .get(trusted_auth_url(&metadata["jwks_uri"])?)
         .timeout(Duration::from_secs(30))
         .send()
@@ -900,7 +918,8 @@ async fn disconnect_chatgpt_transaction(account_id: &str) -> Result<DisconnectRe
     if let Some(c) = r.credentials.take() {
         if let Ok(meta) = discovery().await {
             if let Ok(endpoint) = trusted_auth_url(&meta["revocation_endpoint"]) {
-                if let Ok(response) = http_client()?
+                if let Ok(response) = http_client()
+                    .await?
                     .post(endpoint)
                     .form(&[
                         ("token", c.refresh_token.as_str()),
@@ -993,7 +1012,8 @@ pub async fn chatgpt_models_cached(account_id: &str) -> Result<Vec<AccountModel>
 }
 
 async fn chatgpt_catalog(token: &str) -> Result<Vec<AccountModel>> {
-    let response = http_client()?
+    let response = http_client()
+        .await?
         .get(format!("{RESOURCE}/models"))
         .timeout(Duration::from_secs(30))
         .bearer_auth(token)
@@ -1131,7 +1151,8 @@ fn parse_mistral_models(value: &Value) -> Result<Vec<AccountModel>> {
         .collect()
 }
 async fn mistral_catalog(key: &str) -> Result<Vec<AccountModel>> {
-    let response = http_client()?
+    let response = http_client()
+        .await?
         .get("https://api.mistral.ai/v1/models")
         .timeout(Duration::from_secs(30))
         .bearer_auth(key)
@@ -1148,6 +1169,111 @@ pub async fn mistral_models(account_id: &str) -> Result<Vec<AccountModel>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn read_transport_test_headers(stream: &mut tokio::net::TcpStream) -> String {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut headers = Vec::new();
+            let mut byte = [0];
+            while !headers.ends_with(b"\r\n\r\n") {
+                assert!(headers.len() < 16_384);
+                stream.read_exact(&mut byte).await.unwrap();
+                headers.push(byte[0]);
+            }
+            String::from_utf8(headers).unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn shared_http_transport_reuses_connections_without_sharing_credentials() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // All four calls must share one connection even though every caller
+            // obtains its own Client clone and chooses different credentials.
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for (bearer, api_key) in [
+                (Some("Bearer account-a-fixture"), None),
+                (Some("Bearer account-b-fixture"), None),
+                (None, Some("api-key-fixture")),
+                (None, None),
+            ] {
+                let headers = read_transport_test_headers(&mut stream).await;
+                let value = |name: &str| {
+                    headers.lines().find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case(name).then_some(value.trim())
+                    })
+                };
+                assert_eq!(value("authorization"), bearer);
+                assert_eq!(value("x-api-key"), api_key);
+                assert_eq!(value("cookie"), None);
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: account=fixture\r\n\r\nok")
+                    .await
+                    .unwrap();
+            }
+        });
+        for (bearer, api_key) in [
+            (Some("account-a-fixture"), None),
+            (Some("account-b-fixture"), None),
+            (None, Some("api-key-fixture")),
+            (None, None),
+        ] {
+            let mut request = http_client()
+                .await
+                .unwrap()
+                .get(format!("http://{address}/models"))
+                .timeout(Duration::from_secs(5));
+            if let Some(bearer) = bearer {
+                request = request.bearer_auth(bearer);
+            }
+            if let Some(api_key) = api_key {
+                request = request.header("x-api-key", api_key);
+            }
+            assert_eq!(request.send().await.unwrap().bytes().await.unwrap(), "ok");
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_http_transport_does_not_follow_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination_address = destination.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let headers = read_transport_test_headers(&mut stream).await;
+            assert!(headers.contains("Bearer private-account-fixture"));
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{destination_address}/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let response = http_client()
+            .await
+            .unwrap()
+            .get(format!("http://{address}/models"))
+            .bearer_auth("private-account-fixture")
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        server.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), destination.accept())
+                .await
+                .is_err()
+        );
+    }
 
     async fn assert_blocked_store_operation_is_cancellable(save: bool) {
         let directory = tempfile::tempdir().unwrap();

@@ -152,10 +152,33 @@ pub async fn extract_file_bytes_with_options(
     extraction_dir: &Path,
     options: &BodyOpenOptions,
 ) -> Result<ExtractedFile, EvidenceIOError> {
+    extract_file_bytes_with_limit(
+        pool,
+        image_path,
+        file_id,
+        partition_id,
+        extraction_dir,
+        options,
+        MAX_EXTRACTION_BYTES,
+    )
+    .await
+}
+
+/// Extract through the existing evidence access path with a stricter caller limit.
+pub async fn extract_file_bytes_with_limit(
+    pool: &SqlitePool,
+    image_path: &str,
+    file_id: u64,
+    partition_id: i64,
+    extraction_dir: &Path,
+    options: &BodyOpenOptions,
+    limit: u64,
+) -> Result<ExtractedFile, EvidenceIOError> {
+    let limit = limit.min(MAX_EXTRACTION_BYTES);
     let file_row = sqlx::query(
         "SELECT id, evidence_id, name, absolute_path FROM system_files WHERE identifier = ? AND partition_id = ? LIMIT 1",
     )
-    .bind(file_id as i64)
+    .bind(i64::try_from(file_id).map_err(|_|EvidenceIOError("File identifier exceeds SQLite range".into()))?)
     .bind(partition_id)
     .fetch_one(pool)
     .await
@@ -170,14 +193,31 @@ pub async fn extract_file_bytes_with_options(
         return Err(EvidenceIOError("Empty image path provided".to_string()));
     } else if Path::new(image_path).is_dir() {
         let full_path = confined_source_path(Path::new(image_path), &absolute_path)?;
+        if std::fs::metadata(&full_path)
+            .map_err(|e| EvidenceIOError(e.to_string()))?
+            .len()
+            > limit
+        {
+            return Err(EvidenceIOError(
+                "Source exceeds the caller extraction limit".into(),
+            ));
+        }
         check_extraction_size(
             std::fs::metadata(&full_path)
                 .map_err(|e| EvidenceIOError(e.to_string()))?
                 .len(),
         )?;
-        std::fs::read(&full_path).map_err(|e| {
-            EvidenceIOError(format!("Local FS Error reading {:?}: {}", full_path, e))
-        })?
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(&full_path)
+            .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
+            .map_err(|e| EvidenceIOError(format!("Local evidence read failed: {e}")))?;
+        if bytes.len() as u64 > limit {
+            return Err(EvidenceIOError(
+                "Source grew beyond the caller extraction limit".into(),
+            ));
+        }
+        bytes
     } else {
         let mut fs = open_filesystem_with_options(image_path, partition_id, pool, options).await?;
 
@@ -186,11 +226,21 @@ pub async fn extract_file_bytes_with_options(
         })?;
 
         check_extraction_size(file.size())?;
+        if file.size() > limit {
+            return Err(EvidenceIOError(
+                "Source exceeds the caller extraction limit".into(),
+            ));
+        }
 
         fs.read_file_content(&file)
             .map_err(|e| EvidenceIOError(format!("Failed to read file bytes: {}", e)))?
     };
 
+    if content.len() as u64 > limit {
+        return Err(EvidenceIOError(
+            "Extracted content exceeds the caller limit".into(),
+        ));
+    }
     let sha256 = hex::encode(Sha256::digest(&content));
     let safe_name = file_name.replace(|c: char| !c.is_alphanumeric() && c != '.', "_");
     let scoped_dir = extraction_dir
@@ -212,7 +262,16 @@ pub async fn extract_file_bytes_with_options(
     let dump_path = scoped_dir.join(dump_filename);
 
     if dump_path.exists() {
-        let persisted = std::fs::read(&dump_path).map_err(|e| EvidenceIOError(e.to_string()))?;
+        use std::io::Read;
+        let mut persisted = Vec::new();
+        std::fs::File::open(&dump_path)
+            .and_then(|file| file.take(limit + 1).read_to_end(&mut persisted))
+            .map_err(|e| EvidenceIOError(e.to_string()))?;
+        if persisted.len() as u64 > limit {
+            return Err(EvidenceIOError(
+                "Existing extracted file exceeds the caller limit".into(),
+            ));
+        }
         if hex::encode(Sha256::digest(&persisted)) != sha256 {
             return Err(EvidenceIOError(
                 "Existing extracted file failed SHA-256 verification".into(),

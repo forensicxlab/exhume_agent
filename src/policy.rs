@@ -1,6 +1,30 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Host-owned allowlist. Tool descriptions and declared destinations cannot grant autonomy.
+/// Unknown host integrations and shell commands always require an investigator decision.
+pub(crate) fn autonomous_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "query_index"
+            | "query_sqlite_file"
+            | "list_partitions"
+            | "detect_filesystem"
+            | "list_dir"
+            | "extract_file"
+            | "describe_image"
+            | "transcribe_audio"
+            | "list_specialists"
+            | "delegate_index_task"
+            | "follow_up_index_task"
+            | "delegate_task"
+            | "follow_up_task"
+            | "collect_case_observations"
+            | "correlate_case"
+            | "hash_case_attachments"
+    )
+}
+
 fn default_turn_timeout_secs() -> u64 {
     300
 }

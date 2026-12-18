@@ -55,6 +55,7 @@ impl AgentConfig {
         let provider = arg_provider
             .or_else(|| env::var("AGENT_PROVIDER").ok())
             .unwrap_or_else(|| "ollama".to_string());
+        validate_provider(&provider)?;
         let auth_mode = match (
             arg_auth_mode,
             env::var("AGENT_AUTH_MODE").unwrap_or_default().as_str(),
@@ -69,7 +70,6 @@ impl AgentConfig {
             .or_else(|| env::var("AGENT_MODEL").ok())
             .unwrap_or_else(|| {
                 match provider.as_str() {
-                    "copilot" => "forensic-qwen",
                     "openai" | "mistral" | "claude" | "anthropic" => "",
                     _ => "llama3",
                 }
@@ -83,8 +83,6 @@ impl AgentConfig {
                     "http://127.0.0.1:11434/api".to_string()
                 } else if provider == "openai" {
                     "https://api.openai.com/v1".to_string()
-                } else if provider == "copilot" {
-                    "http://10.0.0.198".to_string()
                 } else if provider == "mistral" {
                     "https://api.mistral.ai/v1".to_string()
                 } else if provider == "claude" || provider == "anthropic" {
@@ -149,6 +147,7 @@ impl AgentConfig {
     /// Inference destination to approve before sending case material. Native Claude
     /// routing is opaque; its logical destination is never asserted as a public API URL.
     pub fn processing_destination(&self) -> Result<String> {
+        validate_provider(&self.provider)?;
         if self.auth_mode == AuthMode::Subscription {
             return Ok(match self.provider.as_str() {
                 "openai" => "https://api.openai.com/v1",
@@ -157,9 +156,6 @@ impl AgentConfig {
                 _ => anyhow::bail!("Subscription authentication is unsupported for this provider"),
             }
             .to_string());
-        }
-        if self.provider == "copilot" {
-            return self.copilot_llm_endpoint();
         }
         if self.provider == "ollama" {
             let mut url = reqwest::Url::parse(&self.endpoint)?;
@@ -177,47 +173,16 @@ impl AgentConfig {
             .clone()
             .or_else(|| (!self.endpoint.trim().is_empty()).then(|| self.endpoint.clone()))
     }
-
-    pub fn copilot_llm_endpoint(&self) -> Result<String> {
-        self.service_endpoint(self.llm_endpoint.as_deref(), 8000, "/v1")
-    }
-
-    pub fn copilot_image_endpoint(&self) -> Result<String> {
-        self.service_endpoint(self.image_endpoint.as_deref(), 8001, "/v1/describe")
-    }
-
-    pub fn copilot_audio_endpoint(&self) -> Result<String> {
-        self.service_endpoint(self.audio_endpoint.as_deref(), 8002, "/v1/transcribe")
-    }
-
-    fn service_endpoint(
-        &self,
-        explicit: Option<&str>,
-        default_port: u16,
-        default_path: &str,
-    ) -> Result<String> {
-        if let Some(explicit) = explicit.filter(|value| !value.trim().is_empty()) {
-            return Ok(normalize_endpoint(explicit));
-        }
-
-        let mut url = reqwest::Url::parse(&normalize_endpoint(&self.endpoint))
-            .map_err(|error| anyhow::anyhow!("Invalid agent endpoint: {error}"))?;
-        url.set_port(Some(default_port))
-            .map_err(|_| anyhow::anyhow!("Agent endpoint cannot accept a port"))?;
-        url.set_path(default_path);
-        url.set_query(None);
-        url.set_fragment(None);
-        Ok(url.to_string().trim_end_matches('/').to_string())
-    }
 }
 
-fn normalize_endpoint(endpoint: &str) -> String {
-    let endpoint = endpoint.trim();
-    if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
-        endpoint.to_string()
-    } else {
-        format!("http://{endpoint}")
+fn validate_provider(provider: &str) -> Result<()> {
+    if !matches!(
+        provider,
+        "openai" | "mistral" | "claude" | "anthropic" | "ollama"
+    ) {
+        anyhow::bail!("Unsupported model provider '{provider}'; select OpenAI compatible, Mistral, Claude or Ollama explicitly. No fallback was attempted");
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -265,5 +230,21 @@ mod tests {
             c.processing_destination().unwrap(),
             "http://localhost:11434/api"
         );
+    }
+
+    #[test]
+    fn unsupported_saved_providers_never_resolve_to_another_service() {
+        let mut config = legacy_config();
+        config.provider = "copilot".into();
+        config.endpoint = "http://127.0.0.1".into();
+        assert!(config.processing_destination().is_err());
+        assert!(AgentConfig::from_environment_or_args(
+            Some(config.provider),
+            Some("old-model".into()),
+            Some(config.endpoint),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("Unsupported model provider"));
     }
 }

@@ -47,6 +47,14 @@ pub struct MediaOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcription: Option<String>,
     pub limitations: Vec<String>,
+    #[serde(default)]
+    pub segments: Vec<TranscriptSegment>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TranscriptSegment {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
 }
 #[derive(Debug, thiserror::Error)]
 #[error("Media interpretation failed: {0}")]
@@ -60,6 +68,8 @@ struct MediaSource {
     image_path: String,
     extraction_dir: PathBuf,
     body_open_options: Arc<exhume_body::BodyOpenOptions>,
+    selected_transcription_model: bool,
+    expected_sha256: Option<String>,
 }
 #[derive(Clone)]
 pub struct DescribeImageTool(MediaSource);
@@ -91,14 +101,10 @@ pub fn media_destination(config: &AgentConfig, tool_name: &str) -> Result<Proces
         );
     }
     let image = tool_name == "describe_image";
-    let (endpoint, model) = if config.provider == "copilot" {
+    let (endpoint, model) = if config.provider == "ollama" && image {
         (
-            if image {
-                config.copilot_image_endpoint()?
-            } else {
-                config.copilot_audio_endpoint()?
-            },
-            String::new(),
+            format!("{}/chat", config.processing_destination()?),
+            config.model.clone(),
         )
     } else if config.provider == "openai" || config.provider == "mistral" && image {
         let base = checked_url(
@@ -106,7 +112,12 @@ pub fn media_destination(config: &AgentConfig, tool_name: &str) -> Result<Proces
                 .openai_endpoint()
                 .ok_or_else(|| anyhow!("Media provider endpoint is missing"))?,
         )?;
-        if config.api_key.trim().is_empty() {
+        if config.api_key.trim().is_empty()
+            && matches!(
+                reqwest::Url::parse(&base)?.host_str(),
+                Some("api.openai.com" | "api.mistral.ai")
+            )
+        {
             bail!("Media provider API key is missing");
         }
         if image {
@@ -138,7 +149,7 @@ pub fn media_destination(config: &AgentConfig, tool_name: &str) -> Result<Proces
         }
     } else {
         bail!(
-            "This provider has no bounded media adapter. Propose a separately approved OpenAI-compatible API or local Copilot media step."
+            "This provider has no bounded media adapter. Select an explicit OpenAI-compatible API or Ollama media profile; no fallback is permitted."
         );
     };
     Ok(ProcessingDestination {
@@ -148,6 +159,66 @@ pub fn media_destination(config: &AgentConfig, tool_name: &str) -> Result<Proces
         authentication_mode: "api_key".into(),
         account_id: None,
     })
+}
+
+/// Explicit audio model selection for specialist profiles, including private compatible APIs.
+pub fn configured_transcription_destination(config: &AgentConfig) -> Result<ProcessingDestination> {
+    if config.provider == "ollama" {
+        if config.auth_mode != AuthMode::ApiKey || config.model.trim().is_empty() {
+            bail!(
+                "Select an explicit Ollama transcription model with local-service authentication"
+            );
+        }
+        let base = reqwest::Url::parse(&checked_url(&config.endpoint)?)?;
+        let endpoint = match config
+            .audio_endpoint
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+        {
+            Some(endpoint) => checked_url(endpoint)?,
+            None => {
+                let path = base.path().trim_end_matches('/');
+                let prefix = path
+                    .strip_suffix("/api")
+                    .or_else(|| path.strip_suffix("/v1"))
+                    .unwrap_or(path);
+                let mut url = base.clone();
+                url.set_path(&format!("{prefix}/v1/audio/transcriptions"));
+                url.to_string()
+            }
+        };
+        if reqwest::Url::parse(&endpoint)?.origin() != base.origin() {
+            bail!("Ollama transcription must use the configured server's origin; configure a separate connection for another server");
+        }
+        return Ok(ProcessingDestination {
+            provider: "ollama".into(),
+            endpoint,
+            model: config.model.clone(),
+            authentication_mode: "api_key".into(),
+            account_id: None,
+        });
+    }
+    let mut config = config.clone();
+    if config.provider == "openai" && config.audio_endpoint.is_none() {
+        config.audio_endpoint = Some(format!(
+            "{}/audio/transcriptions",
+            checked_url(
+                &config
+                    .openai_endpoint()
+                    .ok_or_else(|| anyhow!("Missing audio endpoint"))?
+            )?
+        ));
+    }
+    let mut destination = media_destination(&config, "transcribe_audio")?;
+    destination.model = config.model;
+    Ok(destination)
+}
+
+impl TranscribeAudioTool {
+    pub fn with_transcription_model(mut self) -> Self {
+        self.0.selected_transcription_model = true;
+        self
+    }
 }
 
 impl MediaSource {
@@ -182,13 +253,14 @@ impl MediaSource {
                 .size()
         };
         check_size(size)?;
-        let extracted = evidence_io::extract_file_bytes_with_options(
+        let extracted = evidence_io::extract_file_bytes_with_limit(
             &self.pool,
             &self.image_path,
             args.file_id,
             args.partition_id,
             &self.extraction_dir,
             &self.body_open_options,
+            MAX_MEDIA_BYTES,
         )
         .await?;
         check_size(extracted.content.len() as u64)?;
@@ -198,12 +270,23 @@ impl MediaSource {
         Ok(extracted)
     }
     async fn interpret(&self, args: MediaArgs, tool_name: &str) -> Result<MediaOutput> {
-        let destination = media_destination(&self.config, tool_name)?;
+        let destination = if self.selected_transcription_model {
+            configured_transcription_destination(&self.config)?
+        } else {
+            media_destination(&self.config, tool_name)?
+        };
         let extracted = self.extract(&args).await?;
+        if self
+            .expected_sha256
+            .as_ref()
+            .is_some_and(|expected| expected != &extracted.sha256)
+        {
+            bail!("Source changed before media dispatch");
+        }
         let image = tool_name == "describe_image";
-        let client = auth::http_client()?;
+        let client = auth::http_client().await?;
         let mut request = client.post(&destination.endpoint);
-        if self.config.provider != "copilot" {
+        if self.config.provider != "ollama" {
             request = request.bearer_auth(&self.config.api_key);
         }
         let response = if image {
@@ -213,8 +296,8 @@ impl MediaSource {
                 args.objective
             );
             let encoded = STANDARD.encode(&extracted.content);
-            let body = if self.config.provider == "copilot" {
-                json!({"image_base64": encoded, "prompt": prompt})
+            let body = if self.config.provider == "ollama" {
+                json!({"model":destination.model,"stream":false,"messages":[{"role":"user","content":prompt,"images":[encoded]}]})
             } else {
                 json!({"model": destination.model, "messages": [{"role": "user", "content": [
                     {"type":"text", "text":prompt}, {"type":"image_url", "image_url":{"url":format!("data:{mime};base64,{encoded}")}}
@@ -223,29 +306,73 @@ impl MediaSource {
             request.json(&body).send().await?
         } else {
             let (extension, mime) = audio_type(&extracted.file_name)?;
+            if self.config.provider == "ollama" && extension != "wav" {
+                bail!("Ollama transcription currently requires WAV audio. Propose conversion of a derived copy before transcription; original evidence must remain unchanged.");
+            }
             let part = reqwest::multipart::Part::bytes(extracted.content.clone())
                 .file_name(format!("evidence.{extension}"))
                 .mime_str(mime)?;
             let mut form = reqwest::multipart::Form::new().part("file", part);
-            if self.config.provider != "copilot" {
-                form = form
-                    .text("model", destination.model.clone())
-                    .text("response_format", "json");
+            form = form.text("model", destination.model.clone()).text(
+                "response_format",
+                if self.selected_transcription_model {
+                    "verbose_json"
+                } else {
+                    "json"
+                },
+            );
+            if self.selected_transcription_model && self.config.provider != "ollama" {
+                form = form.text("timestamp_granularities[]", "segment");
             }
             request.multipart(form).send().await?
         };
-        let value = response_json(response).await?;
-        let (text, model) = parse_media_result(&value, image, self.config.provider == "copilot")?;
+        let mut value = response_json(response).await?;
+        if image && self.config.provider == "ollama" {
+            if value["done"] != true || value.get("error").is_some() {
+                bail!("Ollama image request did not complete");
+            }
+            value = json!({"model":value["model"],"choices":[{"finish_reason":"stop","message":{"content":value["message"]["content"]}}]});
+        }
+        let (text, model) = parse_media_result(&value, image)?;
+        let segments: Vec<TranscriptSegment> = if !image {
+            value
+                .get("segments")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()?
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
+        if segments.len() > 4096
+            || segments.iter().any(|s| {
+                !s.start.is_finite()
+                    || !s.end.is_finite()
+                    || s.start < 0.0
+                    || s.end < s.start
+                    || s.text.len() > MAX_TEXT_BYTES
+            })
+            || segments.iter().map(|s| s.text.len()).sum::<usize>() > MAX_TEXT_BYTES
+        {
+            bail!("Audio service returned invalid or oversized timestamp segments");
+        }
         let mut limitations = vec![if image {
             "Model description is an interpretation of the source image, not an independently verified observation. Review the original pixels.".into()
         } else {
-            "Automated transcription may omit or mishear speech and does not establish speaker identity. Verify relevant passages against the original audio; this adapter supplies no timestamps.".into()
+            "Automated transcription may omit or mishear speech and does not establish speaker identity. Verify relevant passages against the original audio.".into()
         }];
+        if !image && segments.is_empty() {
+            limitations.push("The service supplied no timestamp segments.".into());
+        } else if !image && self.config.provider == "ollama" {
+            limitations.push("Ollama timestamps delimit transcription chunks; they are not word-level alignment or speaker identification.".into());
+        }
         if model.is_none() {
             limitations.push(
                 "The service did not report its actual model; model provenance is unverified."
                     .into(),
             );
+        }
+        if !image && !segments.is_empty() {
+            limitations[0]="Automated transcription and timestamps may contain errors and do not establish speaker identity. Verify cited segments against the original recording.".into();
         }
         if image && extracted.content.starts_with(b"GIF8") {
             limitations.push("Animated GIF frame coverage is not attested by the service.".into());
@@ -265,6 +392,7 @@ impl MediaSource {
             description: image.then(|| text.clone()),
             transcription: (!image).then_some(text),
             limitations,
+            segments,
         })
     }
 }
@@ -333,11 +461,7 @@ async fn response_json(mut response: reqwest::Response) -> Result<Value> {
     serde_json::from_slice(&bytes)
         .context("Media service returned invalid JSON; no result accepted")
 }
-fn parse_media_result(
-    value: &Value,
-    image: bool,
-    copilot: bool,
-) -> Result<(String, Option<String>)> {
+fn parse_media_result(value: &Value, image: bool) -> Result<(String, Option<String>)> {
     if !value.get("error").is_none_or(Value::is_null)
         || value.get("success") == Some(&Value::Bool(false))
     {
@@ -348,7 +472,7 @@ fn parse_media_result(
             bail!("Media service did not report successful completion");
         }
     }
-    let text = if image && !copilot {
+    let text = if image {
         if value["choices"].as_array().map(Vec::len) != Some(1)
             || value["choices"][0]["finish_reason"] != "stop"
         {
@@ -366,7 +490,7 @@ fn parse_media_result(
         .as_str()
         .filter(|v| !v.trim().is_empty())
         .map(str::to_owned);
-    if image && !copilot && model.is_none() {
+    if image && model.is_none() {
         bail!("Image service omitted actual model provenance");
     }
     Ok((text.to_string(), model))
@@ -376,12 +500,13 @@ macro_rules! media_tool {
     ($type:ident, $name:literal, $description:literal) => {
         impl $type {
             pub fn new(pool: Arc<SqlitePool>, evidence_id: i64, config: AgentConfig, image_path: String, extraction_dir: PathBuf) -> Self {
-                Self(MediaSource { pool, evidence_id, config, image_path, extraction_dir, body_open_options: Arc::default() })
+                Self(MediaSource { pool, evidence_id, config, image_path, extraction_dir, body_open_options: Arc::default(), selected_transcription_model:false, expected_sha256:None })
             }
             pub fn with_body_open_options(mut self, options: Arc<exhume_body::BodyOpenOptions>) -> Self {
                 self.0.body_open_options = options;
                 self
             }
+            pub fn with_expected_source_sha256(mut self, sha256:String) -> Self {self.0.expected_sha256=Some(sha256);self}
         }
         impl Tool for $type {
             const NAME: &'static str = $name;
@@ -442,25 +567,19 @@ mod tests {
     }
     #[test]
     fn incomplete_error_and_missing_model_are_not_success() {
-        assert!(
-            parse_media_result(&json!({"text":"plausible", "error":"failed"}), false, true)
-                .is_err()
-        );
-        assert!(
-            parse_media_result(&json!({"text":"plausible", "status":"failed"}), true, true)
-                .is_err()
-        );
+        assert!(parse_media_result(&json!({"text":"plausible", "error":"failed"}), false).is_err());
+        assert!(parse_media_result(&json!({"text":"plausible", "status":"failed"}), true).is_err());
         let mut value = json!({"model":"actual", "choices":[{"finish_reason":"length","message":{"content":"partial"}}]});
-        assert!(parse_media_result(&value, true, false).is_err());
+        assert!(parse_media_result(&value, true).is_err());
         value["choices"][0]["finish_reason"] = json!("stop");
         assert_eq!(
-            parse_media_result(&value, true, false).unwrap().1,
+            parse_media_result(&value, true).unwrap().1,
             Some("actual".into())
         );
         value.as_object_mut().unwrap().remove("model");
-        assert!(parse_media_result(&value, true, false).is_err());
+        assert!(parse_media_result(&value, true).is_err());
         assert_eq!(
-            parse_media_result(&json!({"text":"speech"}), false, false)
+            parse_media_result(&json!({"text":"speech"}), false)
                 .unwrap()
                 .1,
             None
@@ -474,6 +593,195 @@ mod tests {
         assert!(image_mime(b"not an image.png").is_err());
         assert_eq!(image_mime(b"\x89PNG\r\n\x1a\n").unwrap(), "image/png");
         assert!(checked_url("https://secret@example.test/image").is_err());
+    }
+    #[test]
+    fn specialist_media_destinations_keep_the_selected_models_and_private_endpoints() {
+        let mut config = config();
+        config.endpoint = "http://127.0.0.1:8000/v1".into();
+        config.model = "private-transcriber".into();
+        config.api_key.clear();
+        let destination = configured_transcription_destination(&config).unwrap();
+        assert_eq!(destination.model, "private-transcriber");
+        assert_eq!(
+            destination.endpoint,
+            "http://127.0.0.1:8000/v1/audio/transcriptions"
+        );
+        config.provider = "ollama".into();
+        config.endpoint = "http://127.0.0.1:11434".into();
+        config.model = "selected-vision".into();
+        let destination = media_destination(&config, "describe_image").unwrap();
+        assert_eq!(destination.model, "selected-vision");
+        assert_eq!(destination.endpoint, "http://127.0.0.1:11434/api/chat");
+    }
+
+    #[test]
+    fn ollama_transcription_keeps_explicit_model_server_and_authentication_scope() {
+        let mut config = config();
+        config.provider = "ollama".into();
+        config.model = "lfm3-audio:latest".into();
+        config.api_key.clear();
+        for endpoint in [
+            "http://127.0.0.1:11434",
+            "http://127.0.0.1:11434/api/",
+            "http://127.0.0.1:11434/v1",
+        ] {
+            config.endpoint = endpoint.into();
+            let destination = configured_transcription_destination(&config).unwrap();
+            assert_eq!(destination.provider, "ollama");
+            assert_eq!(
+                destination.endpoint,
+                "http://127.0.0.1:11434/v1/audio/transcriptions"
+            );
+            assert_eq!(destination.model, "lfm3-audio:latest");
+            assert_eq!(destination.authentication_mode, "api_key");
+        }
+        // A lead's ordinary reasoning model must not implicitly enable transcription.
+        assert!(media_destination(&config, "transcribe_audio").is_err());
+        config.endpoint = "http://api".into();
+        assert_eq!(
+            configured_transcription_destination(&config)
+                .unwrap()
+                .endpoint,
+            "http://api/v1/audio/transcriptions"
+        );
+        config.endpoint = "http://127.0.0.1:11434/proxy/api".into();
+        assert_eq!(
+            configured_transcription_destination(&config)
+                .unwrap()
+                .endpoint,
+            "http://127.0.0.1:11434/proxy/v1/audio/transcriptions"
+        );
+        config.audio_endpoint = Some("https://other.invalid/v1/audio/transcriptions".into());
+        assert!(configured_transcription_destination(&config).is_err());
+        config.audio_endpoint = None;
+        config.endpoint = "http://user:secret@127.0.0.1:11434".into();
+        assert!(configured_transcription_destination(&config).is_err());
+        config.endpoint = "http://127.0.0.1:11434".into();
+        config.auth_mode = AuthMode::Subscription;
+        assert!(configured_transcription_destination(&config).is_err());
+        config.auth_mode = AuthMode::ApiKey;
+        config.model.clear();
+        assert!(configured_transcription_destination(&config).is_err());
+    }
+
+    #[tokio::test]
+    async fn ollama_audio_posts_to_selected_server_and_retains_chunk_timestamps() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = config();
+        config.provider = "ollama".into();
+        config.endpoint = format!("http://{}", listener.local_addr().unwrap());
+        config.model = "selected-local-audio".into();
+        config.api_key = "must-not-be-sent".into();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let mut chunk = [0; 4096];
+            loop {
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert!(count > 0);
+                bytes.extend_from_slice(&chunk[..count]);
+                assert!(bytes.len() < 65_536);
+                if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header = String::from_utf8_lossy(&bytes[..end]);
+                    let length = header
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap();
+                    if bytes.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let request = String::from_utf8_lossy(&bytes);
+            assert!(request.starts_with("POST /v1/audio/transcriptions "));
+            assert!(request.contains("selected-local-audio"));
+            assert!(request.contains("verbose_json"));
+            assert!(!request.contains("timestamp_granularities"));
+            assert!(!request.contains("must-not-be-sent"));
+            let body = json!({"model":"selected-local-audio","text":"Forty two.","segments":[{"start":0.0,"end":1.0,"text":"Forty two."}]}).to_string();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        });
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("sample.wav"), b"RIFFsynthetic-test-WAVE").unwrap();
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE system_files(id INTEGER,name TEXT,identifier INTEGER,partition_id INTEGER,evidence_id INTEGER,absolute_path TEXT)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO system_files VALUES(1,'sample.wav',10,2,3,'/sample.wav')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let tool = TranscribeAudioTool::new(
+            Arc::new(pool),
+            3,
+            config,
+            source.display().to_string(),
+            root.path().join("extracted"),
+        )
+        .with_transcription_model();
+        let output = Tool::call(
+            &tool,
+            MediaArgs {
+                file_id: 10,
+                partition_id: 2,
+                objective: "Transcribe the test recording".into(),
+            },
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(output.transcription.as_deref(), Some("Forty two."));
+        assert_eq!(output.segments.len(), 1);
+        assert_eq!(output.segments[0].end, 1.0);
+        assert!(output
+            .limitations
+            .iter()
+            .any(|s| s.contains("transcription chunks")));
+        assert!(!output
+            .limitations
+            .iter()
+            .any(|s| s.contains("no timestamp")));
+    }
+    #[tokio::test]
+    async fn changed_media_hash_stops_before_provider_dispatch() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("image.png"), b"\x89PNG\r\n\x1a\nsynthetic").unwrap();
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE system_files(id INTEGER,name TEXT,identifier INTEGER,partition_id INTEGER,evidence_id INTEGER,absolute_path TEXT)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO system_files VALUES(1,'image.png',10,2,3,'/image.png')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut config = config();
+        config.endpoint = "http://127.0.0.1:1/v1".into();
+        let tool = DescribeImageTool::new(
+            Arc::new(pool),
+            3,
+            config,
+            source.display().to_string(),
+            root.path().join("extracted"),
+        )
+        .with_expected_source_sha256("different-source-hash".into());
+        let error = Tool::call(
+            &tool,
+            MediaArgs {
+                file_id: 10,
+                partition_id: 2,
+                objective: "Describe source".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Source changed before media dispatch"));
     }
     #[tokio::test]
     async fn rejects_other_evidence_and_oversized_file_before_extracting() {
@@ -496,6 +804,8 @@ mod tests {
             image_path: evidence.display().to_string(),
             extraction_dir: extraction.clone(),
             body_open_options: Arc::default(),
+            selected_transcription_model: false,
+            expected_sha256: None,
         };
         let args = MediaArgs {
             file_id: 1,

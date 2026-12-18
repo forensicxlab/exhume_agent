@@ -1,4 +1,5 @@
 pub mod detect_fs;
+pub mod documents;
 pub mod extract_file;
 pub mod list_dir;
 pub mod media;

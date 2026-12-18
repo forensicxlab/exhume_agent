@@ -12,7 +12,10 @@ use crate::tools::query_sqlite::QuerySqliteFileTool;
 use crate::tools::shell::ShellTool;
 use crate::ui::UiHandle;
 use anyhow::{anyhow, Result};
-use rig::{message::Message, tool::ToolDyn};
+use rig::{
+    message::{Message, UserContent},
+    tool::ToolDyn,
+};
 use sqlx::SqlitePool;
 use std::sync::Arc;
 
@@ -47,6 +50,9 @@ pub struct ExhumeAgent {
     pub(crate) image_path: String,
     pub(crate) db_path: std::path::PathBuf,
     pub(crate) pool: Arc<SqlitePool>,
+    pub(crate) state_pool: Arc<SqlitePool>,
+    pub(crate) case: Option<Arc<crate::case::CaseWorkspace>>,
+    pub(crate) source_id: Option<String>,
     pub(crate) extraction_dir: std::path::PathBuf,
     pub(crate) is_folder: bool,
     pub(crate) is_logical: bool,
@@ -55,7 +61,10 @@ pub struct ExhumeAgent {
     pub(crate) options: AgentOptions,
     pub(crate) investigation: Arc<tokio::sync::OnceCell<crate::investigation::InvestigationStore>>,
     tool_providers: Vec<Arc<dyn AgentToolProvider>>,
-    body_open_options: Arc<exhume_body::BodyOpenOptions>,
+    pub(crate) body_open_options: Arc<exhume_body::BodyOpenOptions>,
+    pub(crate) team: Option<Arc<crate::tasks::ConfiguredTeam>>,
+    pub(crate) index_readers: Arc<crate::index_specialist::ReaderCache>,
+    pub(crate) index_identity: Option<String>,
 }
 
 impl ExhumeAgent {
@@ -102,6 +111,7 @@ impl ExhumeAgent {
     ) -> Self {
         let is_folder = std::path::Path::new(&image_path).is_dir();
         let extraction_dir = paths::extraction_dir_for_db(&db_path);
+        let index_identity = crate::index_specialist::file_identity(&db_path).ok();
 
         if let Err(e) = std::fs::create_dir_all(&extraction_dir) {
             tracing::warn!(
@@ -114,7 +124,10 @@ impl ExhumeAgent {
             config,
             image_path,
             db_path,
+            state_pool: pool.clone(),
             pool,
+            case: None,
+            source_id: None,
             extraction_dir,
             is_folder,
             is_logical,
@@ -124,12 +137,31 @@ impl ExhumeAgent {
             investigation: Arc::new(tokio::sync::OnceCell::new()),
             tool_providers: Vec::new(),
             body_open_options: Arc::default(),
+            team: None,
+            index_readers: Arc::new(crate::index_specialist::ReaderCache::default()),
+            index_identity,
         }
     }
 
     pub fn with_tool_provider(mut self, provider: Arc<dyn AgentToolProvider>) -> Self {
         self.tool_providers.push(provider);
         self
+    }
+
+    /// Pin a validated team for the lifetime of this session. Existing callers remain valid.
+    pub fn with_team(
+        mut self,
+        config: crate::team::TeamConfig,
+        secrets: std::collections::BTreeMap<String, String>,
+    ) -> Result<Self> {
+        if self.investigation.get().is_some() {
+            return Err(anyhow!("Team configuration is pinned after investigation initialization; open a new session"));
+        }
+        let config = config.migrate();
+        config.validate()?;
+        self.config = config.resolve(&config.lead, &secrets)?;
+        self.team = Some(Arc::new(crate::tasks::ConfiguredTeam { config, secrets }));
+        Ok(self)
     }
 
     /// Supply credentials for the selected image to every evidence-reading tool.
@@ -141,6 +173,10 @@ impl ExhumeAgent {
 
     pub fn config(&self) -> &AgentConfig {
         &self.config
+    }
+
+    pub fn configured_team(&self) -> Option<&crate::tasks::ConfiguredTeam> {
+        self.team.as_deref()
     }
 
     pub fn policy(&self) -> &AgentPolicy {
@@ -163,12 +199,85 @@ impl ExhumeAgent {
         self.ui.as_ref()
     }
 
+    pub fn state_pool(&self) -> &Arc<SqlitePool> {
+        &self.state_pool
+    }
+    pub fn case_workspace(&self) -> Option<&Arc<crate::case::CaseWorkspace>> {
+        self.case.as_ref()
+    }
+    pub fn scoped_evidence_id(&self) -> i64 {
+        self.case
+            .as_ref()
+            .and_then(|c| self.source_id.as_ref().and_then(|id| c.sources.get(id)))
+            .map(|s| s.input.evidence_id)
+            .unwrap_or_else(|| self.evidence_id())
+    }
+    pub(crate) fn for_source(&self, id: Option<&str>) -> Result<Self> {
+        match (&self.case, id) {
+            (Some(c), Some(id)) => c.resolve(self, id),
+            (Some(_), None) => Err(anyhow!("Case tasks require an explicit source_id")),
+            (None, Some(_)) => Err(anyhow!("Source IDs are available only in a case workspace")),
+            (None, None) => Ok(self.clone()),
+        }
+    }
+    pub(crate) fn operation_evidence_ids(&self, args: &serde_json::Value) -> Result<Vec<i64>> {
+        if let Some(case) = &self.case {
+            let ids =
+                if let Some(ids) = args.get("source_ids").and_then(serde_json::Value::as_array) {
+                    ids.iter()
+                        .map(|v| v.as_str().ok_or_else(|| anyhow!("Invalid source ID")))
+                        .collect::<Result<Vec<_>>>()?
+                } else {
+                    vec![args
+                        .get("source_id")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            anyhow!("Case operations require an explicit source_id or source_ids")
+                        })?]
+                };
+            if ids.is_empty()
+                || ids.len() > 16
+                || ids.iter().collect::<std::collections::BTreeSet<_>>().len() != ids.len()
+            {
+                return Err(anyhow!("Invalid case source selection"));
+            }
+            ids.into_iter()
+                .map(|id| {
+                    case.sources
+                        .get(id)
+                        .map(|s| s.input.evidence_id)
+                        .ok_or_else(|| anyhow!("Source outside selected case"))
+                })
+                .collect()
+        } else {
+            Ok(vec![self.evidence_id()])
+        }
+    }
+    pub(crate) fn check_case_destination(
+        &self,
+        ids: &[i64],
+        destination: &crate::investigation::ProcessingDestination,
+    ) -> Result<()> {
+        if let Some(case) = &self.case {
+            let sources = case
+                .sources
+                .iter()
+                .filter(|(_, s)| ids.contains(&s.input.evidence_id))
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            if sources.len() != ids.len() {
+                return Err(anyhow!("Evidence outside selected case"));
+            }
+            case.check_destination(&sources, destination)?;
+        }
+        Ok(())
+    }
     pub fn reporting_enabled(&self) -> bool {
         self.reporting_enabled
     }
 
     pub async fn ensure_session(&self) -> Result<()> {
-        ensure_agent_tables(&self.pool).await?;
+        ensure_agent_tables(&self.state_pool).await?;
         let stored = sqlx::query(
             r#"
             INSERT INTO agent_sessions (
@@ -183,11 +292,16 @@ impl ExhumeAgent {
             "#,
         )
         .bind(&self.options.session_id)
-        .bind(self.options.evidence_id)
+        .bind(
+            self.case
+                .as_ref()
+                .map(|c| c.primary_evidence_id())
+                .unwrap_or(self.options.evidence_id),
+        )
         .bind(&self.config.provider)
         .bind(&self.config.model)
         .bind(self.reporting_enabled)
-        .execute(&*self.pool)
+        .execute(&*self.state_pool)
         .await?;
         if stored.rows_affected() != 1 {
             return Err(anyhow!(
@@ -207,7 +321,7 @@ impl ExhumeAgent {
         let existing: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM agent_messages WHERE session_id = ?")
                 .bind(&self.options.session_id)
-                .fetch_one(&*self.pool)
+                .fetch_one(&*self.state_pool)
                 .await
                 .unwrap_or(0);
         if existing > 0 {
@@ -216,7 +330,7 @@ impl ExhumeAgent {
 
         use sqlx::Row;
         let rows = sqlx::query("SELECT content FROM conversations ORDER BY id ASC")
-            .fetch_all(&*self.pool)
+            .fetch_all(&*self.state_pool)
             .await?;
         for row in rows {
             let content: String = row.get("content");
@@ -231,11 +345,11 @@ impl ExhumeAgent {
                 .bind(&self.options.session_id)
                 .bind(role)
                 .bind(content)
-                .execute(&*self.pool)
+                .execute(&*self.state_pool)
                 .await?;
         }
         sqlx::query("DELETE FROM conversations")
-            .execute(&*self.pool)
+            .execute(&*self.state_pool)
             .await?;
         Ok(())
     }
@@ -247,7 +361,7 @@ impl ExhumeAgent {
         let rows =
             sqlx::query("SELECT content FROM agent_messages WHERE session_id = ? ORDER BY id ASC")
                 .bind(&self.options.session_id)
-                .fetch_all(&*self.pool)
+                .fetch_all(&*self.state_pool)
                 .await
                 .map_err(|e| anyhow!("Failed to load history: {}", e))?;
 
@@ -287,7 +401,7 @@ impl ExhumeAgent {
         .bind(turn_id)
         .bind(role)
         .bind(content)
-        .execute(&*self.pool)
+        .execute(&*self.state_pool)
         .await
         .map_err(|e| anyhow!("Failed to save message: {}", e))?;
         Ok(())
@@ -298,12 +412,12 @@ impl ExhumeAgent {
         self.ensure_session().await?;
         sqlx::query("DELETE FROM agent_messages WHERE session_id = ?")
             .bind(&self.options.session_id)
-            .execute(&*self.pool)
+            .execute(&*self.state_pool)
             .await
             .map_err(|e| anyhow!("Failed to clear history: {}", e))?;
         if self.options.session_id == "default" {
             sqlx::query("DELETE FROM conversations")
-                .execute(&*self.pool)
+                .execute(&*self.state_pool)
                 .await
                 .map_err(|e| anyhow!("Failed to clear legacy history: {e}"))?;
         }
@@ -315,12 +429,21 @@ impl ExhumeAgent {
         let (latest, prior) = history
             .split_last()
             .ok_or_else(|| anyhow!("No user message in history to prompt with."))?;
-        if !matches!(latest, Message::User { .. }) {
+        let Message::User { content } = latest else {
             return Err(anyhow!(
                 "The latest conversation message is not from the user."
             ));
-        }
-        let prompt = message_text(latest);
+        };
+        // The serialized message also contains role/type strings. Only the
+        // investigator's text defines this turn's objective and resume command.
+        let prompt = content
+            .iter()
+            .filter_map(|part| match part {
+                UserContent::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         if prompt.trim().is_empty() {
             return Err(anyhow!("The latest user message is empty."));
         }
@@ -350,7 +473,7 @@ impl ExhumeAgent {
         Ok((prompt, selected))
     }
 
-    /// Run one approved investigation step, or return an actionable pending proposal.
+    /// Run bounded internal investigation steps automatically; return pending external-tool paths for approval.
     pub async fn chat(&self, history: &[Message]) -> Result<String> {
         crate::runtime::chat(self, history, None).await
     }
@@ -403,7 +526,27 @@ impl ExhumeAgent {
             ),
         ];
 
-        if media_destination(&self.config, "describe_image").is_ok() {
+        if self.team.is_some() {
+            // In team mode, all indexed retrieval belongs to the SQLite role.
+            tools.clear();
+            for operation in [
+                "list_specialists",
+                "delegate_index_task",
+                "follow_up_index_task",
+                "delegate_task",
+                "follow_up_task",
+            ] {
+                tools.push(Box::new(crate::tasks::TaskTool {
+                    agent: self.clone(),
+                    operation,
+                }));
+            }
+        }
+
+        if self.team.is_none()
+            && self.config.provider != "ollama"
+            && media_destination(&self.config, "describe_image").is_ok()
+        {
             tools.push(Box::new(
                 DescribeImageTool::new(
                     self.pool.clone(),
@@ -415,7 +558,7 @@ impl ExhumeAgent {
                 .with_body_open_options(self.body_open_options.clone()),
             ));
         }
-        if media_destination(&self.config, "transcribe_audio").is_ok() {
+        if self.team.is_none() && media_destination(&self.config, "transcribe_audio").is_ok() {
             tools.push(Box::new(
                 TranscribeAudioTool::new(
                     self.pool.clone(),
@@ -449,6 +592,33 @@ impl ExhumeAgent {
             tools.extend(provider.tools(&context));
         }
 
+        if self.case.is_some() {
+            for operation in [
+                "collect_case_observations",
+                "correlate_case",
+                "hash_case_attachments",
+            ] {
+                tools.push(Box::new(crate::case::CaseTool {
+                    agent: self.clone(),
+                    operation,
+                }));
+            }
+        }
+        if self.team.is_some() {
+            tools.retain(|tool| {
+                !matches!(
+                    tool.name().as_str(),
+                    "query_index"
+                        | "query_sqlite_file"
+                        | "extract_file"
+                        | "list_dir"
+                        | "list_partitions"
+                        | "detect_filesystem"
+                        | "describe_image"
+                        | "transcribe_audio"
+                )
+            });
+        }
         tools
     }
 
@@ -456,6 +626,26 @@ impl ExhumeAgent {
         &self,
         name: &str,
     ) -> Option<Vec<crate::investigation::ProcessingDestination>> {
+        if self.case.is_some()
+            && matches!(
+                name,
+                "collect_case_observations" | "correlate_case" | "hash_case_attachments"
+            )
+        {
+            return Some(vec![]);
+        }
+        if name == "list_specialists" && self.team.is_some() {
+            return Some(vec![]);
+        }
+        if matches!(
+            name,
+            "delegate_task" | "follow_up_task" | "delegate_index_task" | "follow_up_index_task"
+        ) {
+            return self
+                .team
+                .as_ref()
+                .and_then(|team| crate::tasks::TaskTool::destinations(team, None).ok());
+        }
         if matches!(name, "describe_image" | "transcribe_audio") {
             return media_destination(&self.config, name)
                 .ok()
@@ -511,5 +701,47 @@ fn collect_message_text(value: &serde_json::Value, chunks: &mut Vec<String>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod team_routing_tests {
+    use super::*;
+    #[tokio::test]
+    async fn configured_lead_catalog_never_exposes_native_retrieval_or_file_readers() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let config:AgentConfig=serde_json::from_value(serde_json::json!({"provider":"ollama","endpoint":"http://127.0.0.1:11434","model":"lead"})).unwrap();
+        let team = crate::team::TeamConfig::from_legacy(&config);
+        let agent = ExhumeAgent::new_with_options(
+            config,
+            "unused".into(),
+            "unused.db".into(),
+            Arc::new(pool),
+            false,
+            false,
+            None,
+            Default::default(),
+        )
+        .with_team(team, Default::default())
+        .unwrap();
+        let names = agent
+            .build_tools(1)
+            .into_iter()
+            .map(|t| t.name())
+            .collect::<Vec<_>>();
+        for forbidden in [
+            "query_index",
+            "query_sqlite_file",
+            "extract_file",
+            "list_dir",
+            "describe_image",
+            "transcribe_audio",
+        ] {
+            assert!(!names.iter().any(|n| n == forbidden), "{forbidden}");
+        }
+        assert!(names.iter().any(|n| n == "delegate_index_task"));
     }
 }

@@ -1,0 +1,24 @@
+{
+  "case_id": "case-001",
+  "workspace": "./derived/case-001-agent",
+  "sources": [
+    {
+      "source_id": "phone",
+      "evidence_id": 101,
+      "index_evidence_id": 1,
+      "name": "Exhibit A phone backup",
+      "source_path": "./evidence/phone",
+      "index_path": "./indexes/phone.db",
+      "allowed_destinations": []
+    },
+    {
+      "source_id": "laptop",
+      "evidence_id": 202,
+      "index_evidence_id": 1,
+      "name": "Exhibit B workstation",
+      "source_path": "./evidence/laptop.E01",
+      "index_path": "./indexes/laptop.db",
+      "allowed_destinations": []
+    }
+  ]
+}

@@ -1,7 +1,8 @@
 //! Durable investigator decisions, bounded execution and reproducible observations.
 //!
 //! Only the host's human-facing API may call `decide_step` / `review_finding`.
-//! A language model may propose steps and findings; it cannot grant execution.
+//! The host may authorize bounded internal analysis by policy. Models cannot grant
+//! execution of external tools or approve findings.
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -123,6 +124,46 @@ pub struct StepProposal {
     pub source_selectors: BTreeMap<String, BTreeMap<String, Vec<Value>>>,
     #[serde(default)]
     pub capability_gap: Option<CapabilityGap>,
+}
+
+impl StepProposal {
+    /// External and unknown tools require a human decision, even if labeled read-only.
+    pub fn requires_approval(&self) -> bool {
+        self.permitted_tools.is_empty()
+            || self
+                .permitted_tools
+                .iter()
+                .any(|name| !crate::policy::autonomous_tool(name))
+    }
+
+    /// Keep independent native work executable when a proposed path also mentions external work.
+    /// Dependencies on deferred tools are removed transitively, never silently bypassed.
+    pub(crate) fn internal_part(&self) -> Option<Self> {
+        let mut part = self.clone();
+        part.permitted_tools
+            .retain(|name| crate::policy::autonomous_tool(name));
+        loop {
+            let before = part.permitted_tools.clone();
+            part.permitted_tools.retain(|name| {
+                self.tool_dependencies
+                    .get(name)
+                    .is_none_or(|deps| deps.iter().all(|dep| before.contains(dep)))
+            });
+            if before == part.permitted_tools {
+                break;
+            }
+        }
+        if part.permitted_tools.is_empty() {
+            return None;
+        }
+        part.tool_dependencies
+            .retain(|name, _| part.permitted_tools.contains(name));
+        part.source_selectors
+            .retain(|name, _| part.permitted_tools.contains(name));
+        part.recommended = true;
+        part.limitations.push("External tools in the original proposal were deferred; only independent internal operations are authorized.".into());
+        Some(part)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -276,6 +317,9 @@ pub struct StepCheckpoint {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StepRecord {
     pub proposal: StepProposal,
+    /// Derived from the host tool policy when returning a snapshot, including old sessions.
+    #[serde(default)]
+    pub approval_required: bool,
     pub state: StepState,
     pub turn_id: Option<String>,
     pub started_unix_secs: Option<u64>,
@@ -410,7 +454,11 @@ impl InvestigationStore {
     }
 
     pub async fn snapshot(&self) -> Result<InvestigationSnapshot> {
-        self.load().await
+        let mut state = self.load().await?;
+        for step in &mut state.steps {
+            step.approval_required = step.proposal.requires_approval();
+        }
+        Ok(state)
     }
 
     pub async fn set_case_brief(&self, brief: CaseBrief) -> Result<()> {
@@ -502,12 +550,55 @@ impl InvestigationStore {
         state
             .steps
             .extend(proposals.into_iter().map(|proposal| StepRecord {
+                approval_required: proposal.requires_approval(),
                 proposal,
                 state: StepState::PendingApproval,
                 turn_id: None,
                 started_unix_secs: None,
                 checkpoint: None,
             }));
+        self.persist(&mut state).await
+    }
+
+    /// Host-only policy decision for bounded native analysis. Never records human consent.
+    /// External tools remain pending; nested subprocesses require their own machine approval.
+    pub(crate) async fn authorize_internal_step(&self, step_id: &str) -> Result<()> {
+        let _guard = self.gate.lock().await;
+        let mut state = self.load().await?;
+        if state
+            .brief
+            .as_ref()
+            .is_none_or(|b| b.objective.trim().is_empty())
+        {
+            bail!("A case objective is required before internal analysis");
+        }
+        if state.steps.iter().any(|s| s.state == StepState::Running) {
+            bail!("A step is already running");
+        }
+        let index = state
+            .steps
+            .iter()
+            .position(|s| s.proposal.id == step_id)
+            .ok_or_else(|| anyhow!("Unknown step"))?;
+        if state.steps[index].state != StepState::PendingApproval
+            || state.steps[index].proposal.requires_approval()
+        {
+            bail!("Only a pending internal analysis step can be authorized by policy");
+        }
+        for (i, step) in state.steps.iter_mut().enumerate() {
+            if i != index && matches!(step.state, StepState::PendingApproval | StepState::Approved)
+            {
+                step.state = StepState::Interrupted;
+            }
+        }
+        state.brief_confirmed = true;
+        state.steps[index].state = StepState::Approved;
+        state.steps[index].approval_required = false;
+        state.decisions.push(DecisionRecord {
+            target_id: step_id.into(), decision: "PolicyAuthorized".into(), actor: "runtime".into(),
+            rationale: "Bounded internal evidence analysis; external tools still require investigator approval.".into(),
+            recorded_unix_secs: now(),
+        });
         self.persist(&mut state).await
     }
 
@@ -584,13 +675,8 @@ impl InvestigationStore {
         let _guard = self.gate.lock().await;
         let mut state = self.load().await?;
         ensure_exported(&state)?;
-        if !state.brief_confirmed
-            || state
-                .steps
-                .iter()
-                .any(|s| s.state == StepState::Running || s.turn_id.as_deref() == Some(turn_id))
-        {
-            bail!("Case brief must be confirmed and turn ID must be new, with no running step");
+        if !state.brief_confirmed || state.steps.iter().any(|s| s.state == StepState::Running) {
+            bail!("Case scope must be confirmed, with no running step");
         }
         let step = state
             .steps
@@ -624,7 +710,41 @@ impl InvestigationStore {
             .cloned()
             .ok_or_else(|| anyhow!("No investigator-approved step is active for this turn"))?;
         let proposal = &step.proposal;
-        if !proposal.permitted_tools.iter().any(|t| t == tool_name) {
+        if matches!(
+            tool_name,
+            "delegate_task" | "follow_up_task" | "delegate_index_task" | "follow_up_index_task"
+        ) && !proposal
+            .source_selectors
+            .get(tool_name)
+            .is_some_and(|selectors| {
+                (if matches!(tool_name, "delegate_index_task" | "follow_up_index_task") {
+                    ["specialist_id", "evidence_id", "partition_ids"]
+                } else {
+                    ["specialist_id", "file_id", "partition_id"]
+                })
+                .iter()
+                .all(|key| selectors.contains_key(*key))
+            })
+        {
+            bail!("Delegation requires explicit specialist and source selectors");
+        }
+        // Nested SQL inherits its active index delegation's approved scope and
+        // consumes this step's ordinary execution budget.
+        let nested_index = tool_name == "index_query"
+            && state.executions.iter().any(|e| {
+                e.step_id == proposal.id
+                    && e.outcome.is_none()
+                    && matches!(
+                        e.tool_name.as_str(),
+                        "delegate_index_task" | "follow_up_index_task"
+                    )
+                    && parameters
+                        .get("parent_execution_id")
+                        .and_then(Value::as_str)
+                        == Some(e.id.as_str())
+                    && parameters.get("partition_ids") == e.parameters.get("partition_ids")
+            });
+        if !nested_index && !proposal.permitted_tools.iter().any(|t| t == tool_name) {
             bail!("Tool is outside the approved step");
         }
         if let Some(selectors) = proposal.source_selectors.get(tool_name) {
@@ -920,6 +1040,7 @@ impl InvestigationStore {
         let step = state
             .steps
             .iter_mut()
+            .rev()
             .find(|s| s.turn_id.as_deref() == Some(turn_id))
             .ok_or_else(|| anyhow!("Unknown step turn"))?;
         if !matches!(step.state, StepState::Running | StepState::Checkpoint) {
@@ -927,10 +1048,11 @@ impl InvestigationStore {
         }
         step.state = next;
         step.checkpoint = Some(checkpoint);
+        let step_id = step.proposal.id.clone();
         for execution in state
             .executions
             .iter_mut()
-            .filter(|e| e.turn_id == turn_id && e.outcome.is_none())
+            .filter(|e| e.step_id == step_id && e.turn_id == turn_id && e.outcome.is_none())
         {
             execution.completed_unix_secs = Some(now());
             execution.outcome = Some(ToolOutcome::new(
@@ -1270,10 +1392,10 @@ fn fenced(out: &mut String, language: &str, value: &str) {
     out.push_str(&format!("{fence}{language}\n{value}\n{fence}\n\n"));
 }
 pub fn render_markdown(state: &InvestigationSnapshot) -> String {
-    let mut out = format!("# Investigation working report\n\nSession: `{}` · revision: {}\n\nThis is an investigator-reviewed working record. Tool success verifies execution, not the truth of an interpretation. No case-resolution decision is made by the assistant.\n\n", state.session_id, state.revision);
+    let mut out = format!("# Investigation working report\n\nSession: `{}` · revision: {}\n\nThis is a working record for investigator review. Tool success verifies execution, not the truth of an interpretation. No case-resolution decision is made by the assistant.\n\n", state.session_id, state.revision);
     if let Some(brief) = &state.brief {
         out.push_str(&format!(
-            "## Case brief\n\nObjective: {}\n\nInvestigator confirmed: {}\n\n",
+            "## Case brief\n\nObjective: {}\n\nExecution scope confirmed (human decision or internal policy): {}\n\n",
             brief.objective, state.brief_confirmed
         ));
         for source in &brief.evidence {
@@ -1560,6 +1682,99 @@ mod tests {
             StepState::Interrupted
         );
     }
+
+    #[tokio::test]
+    async fn policy_authorizes_internal_steps_without_forging_human_consent() {
+        let (store, _directory) = fixture().await;
+        for id in ["read-one", "read-two"] {
+            let mut step = proposal(id);
+            step.permitted_tools = vec!["query_index".into()];
+            step.tool_dependencies.clear();
+            step.source_selectors.clear();
+            store.propose_steps(vec![step]).await.unwrap();
+            store.authorize_internal_step(id).await.unwrap();
+            store.begin_step(id, "same-user-turn").await.unwrap();
+            let permit = store
+                .authorize_tool(
+                    "same-user-turn",
+                    "query_index",
+                    json!({"sql":"SELECT 1"}),
+                    &[7],
+                    None,
+                )
+                .await
+                .unwrap();
+            store
+                .complete_tool(
+                    permit,
+                    ToolOutcome::new(ToolStatus::Success, "{\"row_count\":1}"),
+                )
+                .await
+                .unwrap();
+            store
+                .finish_step("same-user-turn", StepCheckpoint::default())
+                .await
+                .unwrap();
+            assert!(store.begin_step(id, "replay").await.is_err());
+        }
+        let state = store.snapshot().await.unwrap();
+        assert!(state
+            .steps
+            .iter()
+            .all(|s| s.state == StepState::Checkpoint && !s.approval_required));
+        assert!(state
+            .decisions
+            .iter()
+            .all(|d| d.decision == "PolicyAuthorized" && d.actor == "runtime"));
+        assert_eq!(state.executions.len(), 2);
+        assert_ne!(state.executions[0].step_id, state.executions[1].step_id);
+    }
+
+    #[tokio::test]
+    async fn policy_cannot_authorize_shell_or_unknown_tools() {
+        let (store, _directory) = fixture().await;
+        for name in ["shell", "plugin_read_only"] {
+            let mut step = proposal(name);
+            step.permitted_tools = vec![name.into()];
+            step.tool_dependencies.clear();
+            step.source_selectors.clear();
+            store.propose_steps(vec![step]).await.unwrap();
+            assert!(store.authorize_internal_step(name).await.is_err());
+            let state = store.snapshot().await.unwrap();
+            assert!(state.decisions.is_empty());
+            assert_eq!(
+                state.steps.last().unwrap().state,
+                StepState::PendingApproval
+            );
+            assert!(state.steps.last().unwrap().approval_required);
+        }
+    }
+
+    #[test]
+    fn mixed_paths_keep_independent_database_reads_and_preserve_dependencies() {
+        let mut step = proposal("mixed");
+        step.permitted_tools = vec![
+            "query_index".into(),
+            "shell".into(),
+            "collect_case_observations".into(),
+            "correlate_case".into(),
+        ];
+        step.tool_dependencies = BTreeMap::from([
+            ("collect_case_observations".into(), vec!["shell".into()]),
+            (
+                "correlate_case".into(),
+                vec!["collect_case_observations".into()],
+            ),
+        ]);
+        let part = step.internal_part().unwrap();
+        assert_eq!(part.permitted_tools, vec!["query_index"]);
+        assert!(part.tool_dependencies.is_empty());
+        assert!(!part.requires_approval());
+        step.tool_dependencies
+            .insert("query_index".into(), vec!["shell".into()]);
+        assert!(step.internal_part().is_none());
+    }
+
     #[tokio::test]
     async fn failed_dependencies_stop_with_bounded_retries_but_independent_work_continues() {
         let (store, _directory) = fixture().await;

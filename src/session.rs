@@ -43,6 +43,7 @@ pub struct SessionMessage {
 pub struct AgentSessionSnapshot {
     pub session_id: String,
     pub evidence_id: i64,
+    pub case_id: Option<String>,
     pub provider: String,
     pub model: String,
     pub reporting_enabled: bool,
@@ -75,6 +76,7 @@ impl AgentSession {
     pub async fn open(agent: ExhumeAgent) -> Result<Self> {
         validate_session_id(agent.session_id())?;
         agent.ensure_session().await?;
+        sqlx::query("UPDATE agent_specialist_tasks SET status='interrupted' WHERE session_id=? AND status IN ('queued','running')").bind(agent.session_id()).execute(agent.state_pool.as_ref()).await?;
         agent.investigation().await?;
         let history = agent.load_history().await?;
         Ok(Self {
@@ -92,8 +94,24 @@ impl AgentSession {
         self.inner.agent.session_id()
     }
 
+    pub fn case_agent(&self) -> &ExhumeAgent {
+        &self.inner.agent
+    }
+    pub fn contains_evidence(&self, id: i64) -> bool {
+        self.inner
+            .agent
+            .case
+            .as_ref()
+            .map(|c| c.sources.values().any(|s| s.input.evidence_id == id))
+            .unwrap_or_else(|| self.evidence_id() == id)
+    }
     pub fn evidence_id(&self) -> i64 {
-        self.inner.agent.evidence_id()
+        self.inner
+            .agent
+            .case
+            .as_ref()
+            .map(|c| c.primary_evidence_id())
+            .unwrap_or_else(|| self.inner.agent.evidence_id())
     }
 
     pub fn case_template(&self) -> Result<CaseBrief> {
@@ -138,9 +156,19 @@ impl AgentSession {
             .map_err(|_| anyhow!("A turn is running"))?;
         self.require_open().await?;
         let store = self.inner.agent.investigation().await?;
-        store
-            .decide_step(step_id, decision, "investigator", rationale)
-            .await?;
+        let internal = store
+            .snapshot()
+            .await?
+            .steps
+            .iter()
+            .any(|s| s.proposal.id == step_id && !s.proposal.requires_approval());
+        if decision == HumanDecision::Approve && internal {
+            store.authorize_internal_step(step_id).await?;
+        } else {
+            store
+                .decide_step(step_id, decision, "investigator", rationale)
+                .await?;
+        }
         store.snapshot().await
     }
 
@@ -262,13 +290,14 @@ impl AgentSession {
         };
 
         if !matches!(&outcome, TurnOutcome::Completed(_)) {
+            sqlx::query("UPDATE agent_specialist_tasks SET status='cancelled' WHERE session_id=? AND status IN ('queued','running')").bind(self.session_id()).execute(self.inner.agent.state_pool.as_ref()).await?;
             let persist_interruption = async {
                 let store = self.inner.agent.investigation().await?;
                 if store.snapshot().await?.steps.iter().any(|s| s.state == StepState::Running) {
                     let snapshot = store.snapshot().await?;
                     for step in snapshot.steps.iter().filter(|s| s.state == StepState::Running) {
                         if let Some(active_id) = &step.turn_id {
-                            store.interrupt_step(active_id, "Turn cancelled, timed out, or failed; unfinished results are unknown and renewed approval is required.").await?;
+                            store.interrupt_step(active_id, "Turn cancelled, timed out, or failed; unfinished results are unknown and a fresh scoped step is required.").await?;
                         }
                     }
                 }
@@ -341,6 +370,211 @@ impl AgentSession {
         true
     }
 
+    pub async fn review_case_correlation(
+        &self,
+        id: &str,
+        review: &str,
+        rationale: &str,
+    ) -> Result<()> {
+        let _guard = self
+            .inner
+            .turn_gate
+            .try_lock()
+            .map_err(|_| anyhow!("Cannot review while an operation is running"))?;
+        self.require_open().await?;
+        let agent = &self.inner.agent;
+        let case = agent
+            .case
+            .as_ref()
+            .ok_or_else(|| anyhow!("Not a case workspace"))?;
+        case.review(agent, id, review, rationale).await?;
+        case.export(agent).await?;
+        Ok(())
+    }
+
+    pub async fn run_case_comparison(
+        &self,
+        source_ids: Vec<String>,
+        max_records: usize,
+        window_ms: u64,
+    ) -> Result<crate::case::CaseSnapshot> {
+        self.run_native_case_operation(source_ids, max_records, window_ms, None)
+            .await
+    }
+
+    /// Explicit request to read and hash these exact resolved attachments using native code.
+    pub async fn run_case_hashes(
+        &self,
+        source_ids: Vec<String>,
+        observation_ids: Vec<String>,
+        window_ms: u64,
+    ) -> Result<crate::case::CaseSnapshot> {
+        if observation_ids.is_empty() || observation_ids.len() > 10 {
+            return Err(anyhow!("Select 1–10 exact attachment references"));
+        }
+        self.run_native_case_operation(source_ids, 1, window_ms, Some(observation_ids))
+            .await
+    }
+
+    async fn run_native_case_operation(
+        &self,
+        source_ids: Vec<String>,
+        max_records: usize,
+        window_ms: u64,
+        observation_ids: Option<Vec<String>>,
+    ) -> Result<crate::case::CaseSnapshot> {
+        use rig::tool::ToolDyn;
+        let _guard = self
+            .inner
+            .turn_gate
+            .try_lock()
+            .map_err(|_| anyhow!("A turn is already running"))?;
+        self.require_open().await?;
+        let agent = &self.inner.agent;
+        let case = agent
+            .case
+            .as_ref()
+            .ok_or_else(|| anyhow!("Not a case workspace"))?;
+        let hashing = observation_ids.is_some();
+        let operations = [
+            if hashing {
+                "hash_case_attachments"
+            } else {
+                "collect_case_observations"
+            },
+            "correlate_case",
+        ];
+        if source_ids.len() < if hashing { 1 } else { 2 }
+            || source_ids.len() > 16
+            || max_records == 0
+            || max_records > 200
+            || window_ms > 86400000
+        {
+            return Err(anyhow!(
+                "Select 2–16 sources, 1–200 records, and a time window up to one day"
+            ));
+        }
+        let store = agent.investigation().await?;
+        let snapshot = store.snapshot().await?;
+        let mut brief = snapshot
+            .brief
+            .ok_or_else(|| anyhow!("Save the case brief before comparing sources"))?;
+        let ids = agent.operation_evidence_ids(&serde_json::json!({"source_ids":source_ids}))?;
+        case.validate(agent, &brief).await?;
+        if brief.objective.is_empty() {
+            brief.objective = "Compare canonical case records".into();
+            store.set_case_brief(brief).await?;
+        }
+        let id = unique_id("comparison");
+        let turn = unique_id("native");
+        let proposal = StepProposal {
+            id: id.clone(),
+            question: if hashing {
+                "Hash the exact selected attachments and compare their digests."
+            } else {
+                "Compare selected case records using native repeatable rules."
+            }
+            .into(),
+            rationale:
+                "Investigator explicitly requested bounded source collection and comparison.".into(),
+            evidence_ids: ids.clone(),
+            permitted_tools: operations.iter().map(|op| (*op).into()).collect(),
+            limits: crate::investigation::StepLimits {
+                max_tool_calls: 2,
+                max_retries_per_tool: 0,
+                max_duration_secs: 120,
+                max_output_bytes: 262144,
+            },
+            stop_conditions: vec!["Stop on changed sources or exhausted bounds.".into()],
+            recommended: true,
+            estimated_effort: format!("Up to {max_records} canonical messages per source"),
+            limitations: vec![
+                "Provisional matching; no identity or independent corroboration claim.".into(),
+            ],
+            tool_dependencies: Default::default(),
+            source_selectors: operations
+                .into_iter()
+                .map(|op| {
+                    (op.into(), {
+                        let mut selectors = std::collections::BTreeMap::from([(
+                            "source_ids".into(),
+                            vec![serde_json::json!(source_ids)],
+                        )]);
+                        if op == "hash_case_attachments" {
+                            selectors.insert(
+                                "observation_ids".into(),
+                                vec![serde_json::json!(observation_ids)],
+                            );
+                        }
+                        selectors
+                    })
+                })
+                .collect(),
+            capability_gap: None,
+        };
+        store.propose_steps(vec![proposal]).await?;
+        store.authorize_internal_step(&id).await?;
+        store.begin_step(&id, &turn).await?;
+        let execute = async {
+            for operation in operations {
+                let mut args = serde_json::json!({"source_ids":source_ids,"max_records":max_records,"window_ms":window_ms,"max_matches":100});
+                if operation == "hash_case_attachments" {
+                    args["observation_ids"] = serde_json::json!(observation_ids);
+                }
+                let permit = store
+                    .authorize_tool(&turn, operation, args.clone(), &ids, None)
+                    .await?;
+                let raw = crate::case::CaseTool {
+                    agent: agent.clone(),
+                    operation,
+                }
+                .call(args.to_string())
+                .await
+                .map_err(|e| e.to_string());
+                let outcome = crate::execution::classify(operation, raw);
+                let failed = matches!(
+                    outcome.status,
+                    crate::investigation::ToolStatus::Failed
+                        | crate::investigation::ToolStatus::Unknown
+                );
+                store.complete_tool(permit, outcome).await?;
+                if failed {
+                    return Err(anyhow!(
+                        "Native comparison failed; inspect the execution log"
+                    ));
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let cancellation = CancellationToken::new();
+        *self.inner.active_turn.lock().await = Some(ActiveTurn {
+            id: turn.clone(),
+            cancellation: cancellation.clone(),
+        });
+        self.set_status(AgentSessionStatus::Running).await?;
+        let result = tokio::select! { _=cancellation.cancelled()=>Err(anyhow!("Native comparison cancelled")), value=tokio::time::timeout(Duration::from_secs(120),execute)=>value.map_err(|_|anyhow!("Native comparison timed out")).and_then(|v|v) };
+        self.clear_active_turn(&turn).await;
+        self.set_status(AgentSessionStatus::Idle).await?;
+        if let Err(error) = result {
+            store.interrupt_step(&turn, &error.to_string()).await?;
+            return Err(error);
+        }
+        store
+            .finish_step(
+                &turn,
+                crate::investigation::StepCheckpoint {
+                    limitations: vec![
+                        "Native matches are provisional; source lineage may be shared or unknown."
+                            .into(),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await?;
+        case.export(agent).await?;
+        case.snapshot(agent).await
+    }
+
     pub async fn clear_history(&self) -> Result<()> {
         let _guard = self
             .inner
@@ -355,6 +589,39 @@ impl AgentSession {
 
     pub async fn history(&self) -> Vec<Message> {
         self.inner.history.read().await.clone()
+    }
+
+    pub async fn specialist_tasks(&self) -> Result<Vec<crate::tasks::SpecialistTask>> {
+        crate::tasks::list(self.inner.agent.state_pool.as_ref(), self.session_id()).await
+    }
+
+    pub async fn specialist_task_summaries(
+        &self,
+        before: Option<i64>,
+    ) -> Result<Vec<(i64, crate::tasks::TaskSummary)>> {
+        crate::tasks::summaries(
+            self.inner.agent.state_pool.as_ref(),
+            self.session_id(),
+            before,
+        )
+        .await
+    }
+    pub async fn specialist_task(&self, task_id: &str) -> Result<crate::tasks::SpecialistTask> {
+        crate::tasks::get(
+            self.inner.agent.state_pool.as_ref(),
+            self.session_id(),
+            task_id,
+        )
+        .await
+    }
+
+    pub async fn specialist_transcript(&self, task_id: &str) -> Result<serde_json::Value> {
+        crate::tasks::transcript(
+            self.inner.agent.state_pool.as_ref(),
+            self.session_id(),
+            task_id,
+        )
+        .await
     }
 
     pub async fn close(&self) -> Result<()> {
@@ -381,6 +648,7 @@ impl AgentSession {
         Ok(AgentSessionSnapshot {
             session_id: self.session_id().to_string(),
             evidence_id: self.evidence_id(),
+            case_id: self.inner.agent.case.as_ref().map(|c| c.case_id.clone()),
             provider: self.inner.agent.config().provider.clone(),
             model: self.inner.agent.config().model.clone(),
             reporting_enabled: self.inner.agent.reporting_enabled(),
@@ -398,6 +666,16 @@ impl AgentSession {
         };
         let (name, args) = command.split_once(' ').unwrap_or((command, ""));
         let result = match name {
+            "team" => {
+                let team=self.inner.agent.configured_team().ok_or_else(||anyhow!("No team configured; start with --team-config"))?;
+                serde_json::to_string_pretty(&serde_json::json!({"configuration":team.config,"processing_destinations":self.inner.agent.configured_processing_destinations()?}))?
+            },
+            "case" => {let agent=&self.inner.agent;let case=agent.case.as_ref().ok_or_else(||anyhow!("Not a case workspace"))?;serde_json::to_string_pretty(&case.snapshot(agent).await?)?},
+            "compare" => {#[derive(serde::Deserialize)] #[serde(deny_unknown_fields)] struct Compare {source_ids:Vec<String>,max_records:usize,window_ms:u64} let request:Compare=serde_json::from_str(args)?;serde_json::to_string_pretty(&self.run_case_comparison(request.source_ids,request.max_records,request.window_ms).await?)?},
+            "hash-attachments" => {#[derive(serde::Deserialize)] #[serde(deny_unknown_fields)] struct Hash {source_ids:Vec<String>,observation_ids:Vec<String>,window_ms:u64} let request:Hash=serde_json::from_str(args)?;serde_json::to_string_pretty(&self.run_case_hashes(request.source_ids,request.observation_ids,request.window_ms).await?)?},
+            "correlation-review" => {let mut parts=args.splitn(3,' ');self.review_case_correlation(parts.next().unwrap_or(""),parts.next().unwrap_or(""),parts.next().unwrap_or("")).await?;"Correlation review saved.".into()},
+            "tasks" => serde_json::to_string_pretty(&self.specialist_tasks().await?)?,
+            "task" => serde_json::to_string_pretty(&self.specialist_transcript(args.trim()).await?)?,
             "status" => crate::runtime::pending_summary(&self.investigation_snapshot().await?),
             "brief" => {
                 if args.trim().is_empty() { serde_json::to_string_pretty(&self.investigation_snapshot().await?.brief.unwrap_or(self.case_template()?))? }
@@ -422,7 +700,7 @@ impl AgentSession {
                 "Markdown and execution log exports repaired.".into()
             },
             "run" => return Ok(None),
-            "help" => "Commands: /brief [JSON], /status, /approve <step-id>, /reject <step-id>, /run, /propose <JSON array>, /review <finding-id> accept|reject|corroborate <reason>, /repair-report. Ordinary chat supplies an initial objective; it never grants approval.".into(),
+            "help" => "Commands: /case, /compare <JSON: source_ids,max_records,window_ms>, /hash-attachments <JSON: source_ids,observation_ids,window_ms>, /correlation-review <id> accepted|rejected|needs_corroboration <reason>, /team, /tasks, /task <task-id>, /brief [JSON], /status, /approve <step-id>, /reject <step-id>, /run, /propose <JSON array>, /review <finding-id> accept|reject|corroborate <reason>, /repair-report. Ordinary chat supplies an objective and starts bounded internal analysis. External tools require approval.".into(),
             _ => return Err(anyhow!("Unknown command. Use /help.")),
         };
         Ok(Some(result))
@@ -438,7 +716,7 @@ impl AgentSession {
             "#,
         )
         .bind(self.session_id())
-        .fetch_all(&**self.inner.agent.pool())
+        .fetch_all(&**self.inner.agent.state_pool())
         .await?;
 
         Ok(rows
@@ -471,7 +749,7 @@ impl AgentSession {
         )
         .bind(status.as_str())
         .bind(self.session_id())
-        .execute(&**self.inner.agent.pool())
+        .execute(&**self.inner.agent.state_pool())
         .await?;
         Ok(())
     }
@@ -634,13 +912,12 @@ mod tests {
                 vec!["https://api.anthropic.com/v1"],
             ),
             (
-                "copilot",
+                "openai",
                 AuthMode::ApiKey,
-                "http://127.0.0.1",
+                "http://127.0.0.1:8000/v1",
                 vec![
                     "http://127.0.0.1:8000/v1",
-                    "http://127.0.0.1:8001/v1/describe",
-                    "http://127.0.0.1:8002/v1/transcribe",
+                    "http://127.0.0.1:8000/v1/chat/completions",
                 ],
             ),
         ];
